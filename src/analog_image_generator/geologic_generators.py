@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from math import pi
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -13,6 +14,21 @@ from . import utils
 from .stacked_channels import build_stacked_fluvial
 
 Array = NDArray[np.float32]
+
+
+# ---------------------------------------------------------------------------
+# Braided Network Dataclass
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BraidedChannel:
+    """Track state of a single channel in braided network."""
+
+    y: float  # Current y position (cross-stream)
+    width: float  # Channel width in pixels
+    flow: float = 1.0  # Relative flow (0-1), used for weighted merging
+    active: bool = True  # Whether channel is still active
 
 _MEANDER_DEFAULTS: dict[str, float | int] = {
     "height": 512,
@@ -97,47 +113,136 @@ def generate_meandering(params: dict, rng: np.random.Generator) -> tuple[Array, 
 
     height = int(params.get("height", _MEANDER_DEFAULTS["height"]))
     width = int(params.get("width", _MEANDER_DEFAULTS["width"]))
-    amp_range = _as_pair(params.get("amplitude_range", _MEANDER_DEFAULTS["amplitude_range"]))
-    drift_frac = float(params.get("drift_fraction", _MEANDER_DEFAULTS["drift_fraction"]))
-    centerline = meander_centerline(
-        height,
-        width,
-        int(params.get("n_control_points", 6)),
-        amp_range,
-        drift_frac,
-        rng,
-    )
+
     w_min = float(params.get("channel_width_min", 25.0))
     w_max = float(params.get("channel_width_max", 45.0))
     if w_max < w_min:
         w_min, w_max = w_max, w_min
-    channel_mask = meander_variable_channel(
+
+    # Use physics-based centerline generation by default
+    use_physics = params.get("physics_centerline", True)
+    centerline_metrics: dict = {}
+
+    if use_physics:
+        # Physics-based arc generation with λ = 10-14×W and R_c = 2-3×W
+        channel_width = (w_min + w_max) / 2.0
+        centerline, centerline_metrics = meander_centerline_physics(
+            height,
+            width,
+            channel_width,
+            rng,
+            wavelength_k=_as_pair(params.get("wavelength_k", (10.0, 14.0))),
+            curvature_m=_as_pair(params.get("curvature_m", (2.0, 3.0))),
+        )
+    else:
+        # Legacy sinusoidal generation
+        amp_range = _as_pair(params.get("amplitude_range", _MEANDER_DEFAULTS["amplitude_range"]))
+        drift_frac = float(params.get("drift_fraction", _MEANDER_DEFAULTS["drift_fraction"]))
+        centerline = meander_centerline(
+            height,
+            width,
+            int(params.get("n_control_points", 6)),
+            amp_range,
+            drift_frac,
+            rng,
+        )
+    # Use physics-based curvature-driven width by default
+    mean_channel_width = (w_min + w_max) / 2.0
+    use_physics_width = params.get("physics_width", True)
+    if use_physics_width:
+        channel_mask = meander_variable_channel_curvature(
+            centerline,
+            (height, width),
+            mean_channel_width,
+            rng,
+            variation_range=_as_pair(params.get("width_variation_range", (0.15, 0.30))),
+        )
+    else:
+        # Legacy arbitrary interpolation
+        channel_mask = meander_variable_channel(
+            centerline,
+            (height, width),
+            w_min,
+            w_max,
+            rng,
+        )
+
+    # Generate point bars on inner banks of bends (physics-based)
+    point_bar_mask = add_point_bars(
         centerline,
-        (height, width),
-        w_min,
-        w_max,
+        channel_mask,
+        mean_channel_width,
         rng,
+        extent_range=_as_pair(params.get("point_bar_extent", (1.5, 2.0))),
     )
-    levee_mask = add_levees(channel_mask, int(params.get("levee_iterations", 5)))
-    scroll_mask = add_scroll_bars(channel_mask, float(params.get("scroll_lambda_px", 28.0)))
-    oxbow_mask = add_oxbow(
-        centerline,
-        (height, width),
-        float(params.get("oxbow_probability", 0.25)),
-        rng,
+
+    # Use physics-based exponential levee by default
+    use_physics_levees = params.get("physics_levees", True)
+    if use_physics_levees:
+        levee_mask = add_levees_exponential(
+            channel_mask,
+            mean_channel_width,
+            rng,
+            h0=float(params.get("levee_h0", 1.0)),
+            decay_length_range=_as_pair(params.get("levee_decay_range", (5.0, 15.0))),
+            extent_range=_as_pair(params.get("levee_extent_range", (3.0, 5.0))),
+        )
+    else:
+        # Legacy Gaussian blur method
+        levee_mask = add_levees(channel_mask, int(params.get("levee_iterations", 5)))
+
+    # Use physics-based scroll bars by default (confined to point bar regions)
+    use_physics_scrolls = params.get("physics_scroll_bars", True)
+    if use_physics_scrolls:
+        scroll_mask = add_scroll_bars_physics(
+            centerline,
+            point_bar_mask,
+            mean_channel_width,
+            rng,
+            spacing_range=_as_pair(params.get("scroll_spacing_range", (0.05, 0.15))),
+        )
+    else:
+        # Legacy behavior (incorrect - applies to cutbanks too)
+        scroll_mask = add_scroll_bars(channel_mask, float(params.get("scroll_lambda_px", 28.0)))
+
+    # Use physics-based oxbow generation by default
+    use_physics_oxbow = params.get("physics_oxbow", True)
+    cutoff_locations: list = []
+    if use_physics_oxbow:
+        oxbow_mask, cutoff_locations = add_oxbow_physics(
+            centerline,
+            channel_mask,
+            mean_channel_width,
+            rng,
+            cutoff_multiplier=float(params.get("oxbow_cutoff_multiplier", 1.0)),
+            min_loop_length=int(params.get("oxbow_min_loop_length", 50)),
+        )
+    else:
+        # Legacy behavior (random circle placement)
+        oxbow_mask = add_oxbow(
+            centerline,
+            (height, width),
+            float(params.get("oxbow_probability", 0.25)),
+            rng,
+        )
+
+    floodplain_mask = np.clip(
+        1.0 - np.clip(channel_mask + oxbow_mask + point_bar_mask, 0.0, 1.0), 0.0, 1.0
     )
-    floodplain_mask = np.clip(1.0 - np.clip(channel_mask + oxbow_mask, 0.0, 1.0), 0.0, 1.0)
 
     masks: Dict[str, Array] = {
         "channel": channel_mask,
+        "pointbar": point_bar_mask,
         "levee": levee_mask,
         "scroll_bar": scroll_mask,
         "oxbow": oxbow_mask,
         "floodplain": floodplain_mask,
+        "_oxbow_cutoffs": cutoff_locations,  # Metadata for validation
     }
 
     base_gray = (
         channel_mask * 0.65
+        + point_bar_mask * 0.55
         + levee_mask * 0.2
         + scroll_mask * 0.1
         + oxbow_mask * 0.15
@@ -163,12 +268,37 @@ def generate_braided(params: dict, rng: np.random.Generator) -> tuple[Array, Dic
     bar_spacing = float(params.get("bar_spacing_factor", _BRAIDED_DEFAULTS["bar_spacing_factor"]))
     chute_freq = float(params.get("chute_frequency", _BRAIDED_DEFAULTS["chute_frequency"]))
 
-    thread_masks, thread_info, centerlines = braided_threads(
-        height, width, thread_count, mean_width, rng
-    )
-    channel_mask = np.clip(np.sum(thread_masks, axis=0), 0.0, 1.0)
-    bar_mask = seed_bars(thread_masks, thread_info, bar_spacing, rng, (height, width))
-    chute_mask = add_chutes(centerlines, thread_info, chute_freq, rng, (height, width))
+    # Use physics-based braided network by default
+    use_physics_braided = params.get("physics_braided", True)
+
+    if use_physics_braided:
+        # Physics-based bifurcation-confluence network
+        channel_mask, bar_mask, network_metadata = braided_network(
+            height, width, mean_width, rng,
+            bifurcation_spacing_range=_as_pair(params.get("bifurcation_spacing", (4.0, 5.0))),
+            bar_aspect_ratio=float(params.get("bar_aspect_ratio", 5.0)),
+            bifurcation_probability=float(params.get("bifurcation_probability", 0.6)),
+            confluence_distance=float(params.get("confluence_distance", 2.0)),
+            initial_channel_count=int(params.get("initial_channel_count", 2)),
+        )
+        # Generate chutes between channels
+        chute_mask = np.zeros((height, width), dtype=np.float32)
+        # Simple chute approximation: thin connections where channels are close
+        dist_to_channel = utils.distance_to_mask(channel_mask > 0.5)
+        potential_chutes = (dist_to_channel > mean_width * 0.5) & (dist_to_channel < mean_width * 1.5)
+        chute_mask = potential_chutes.astype(np.float32) * rng.uniform(0.3, 0.5)
+        chute_mask = ndimage.gaussian_filter(chute_mask, sigma=2.0)
+        chute_mask = chute_mask * (rng.random((height, width)) < chute_freq)
+    else:
+        # Legacy parallel sinusoidal threads
+        thread_masks, thread_info, centerlines = braided_threads(
+            height, width, thread_count, mean_width, rng
+        )
+        channel_mask = np.clip(np.sum(thread_masks, axis=0), 0.0, 1.0)
+        bar_mask = seed_bars(thread_masks, thread_info, bar_spacing, rng, (height, width))
+        chute_mask = add_chutes(centerlines, thread_info, chute_freq, rng, (height, width))
+        network_metadata = []
+
     floodplain_mask = np.clip(
         1.0 - np.clip(channel_mask + bar_mask + chute_mask, 0.0, 1.0), 0.0, 1.0
     )
@@ -178,6 +308,7 @@ def generate_braided(params: dict, rng: np.random.Generator) -> tuple[Array, Dic
         "bar": bar_mask,
         "chute": chute_mask,
         "floodplain": floodplain_mask,
+        "_network_metadata": network_metadata,  # Store bifurcation/confluence events
     }
     gray = channel_mask * 0.6 + bar_mask * 0.25 + chute_mask * 0.15 + floodplain_mask * 0.45
     analog, masks = compose_braided(
@@ -243,7 +374,11 @@ def meander_centerline(
     drift_frac: float,
     rng: np.random.Generator,
 ) -> Array:
-    """Sinuous belt centerline from control points (anchor-fluvial-meander-centerline)."""
+    """Sinuous belt centerline from control points (anchor-fluvial-meander-centerline).
+
+    NOTE: This is the legacy sinusoidal implementation. For physics-based generation,
+    use meander_centerline_physics() which enforces λ = 10-14×W and R_c = 2-3×W.
+    """
 
     n_ctrl = max(3, n_ctrl)
     ctrl_x = np.linspace(0, width - 1, n_ctrl)
@@ -261,6 +396,128 @@ def meander_centerline(
     return centerline.astype(np.float32)
 
 
+def meander_centerline_physics(
+    height: int,
+    width: int,
+    channel_width: float,
+    rng: np.random.Generator,
+    *,
+    wavelength_k: Tuple[float, float] = (10.0, 14.0),
+    curvature_m: Tuple[float, float] = (2.0, 3.0),
+) -> Tuple[Array, dict]:
+    """Generate meander centerline with physics constraints (anchor-fluvial-meander-centerline-physics).
+
+    Implements Leopold & Wolman (1960) empirical relationships:
+        G1: λ = k × W, where k ∈ [10, 14]
+        G2: R_c = m × W, where m ∈ [2, 3]
+        G5: Bends are circular arcs, not sinusoids
+
+    Args:
+        height: Image height in pixels
+        width: Image width in pixels
+        channel_width: Bankfull channel width in pixels
+        rng: Random number generator
+        wavelength_k: Range for wavelength multiplier k (default 10-14)
+        curvature_m: Range for curvature multiplier m (default 2-3)
+
+    Returns:
+        centerline: 1D array of y-coordinates at regular x-spacing
+        metrics: Dict with measured wavelength_ratio, curvature_ratio, sinuosity
+    """
+    # Sample physics parameters
+    k = rng.uniform(*wavelength_k)
+    m = rng.uniform(*curvature_m)
+    wavelength = k * channel_width
+    base_radius = m * channel_width
+
+    # Calculate arc geometry
+    half_wavelength = wavelength / 2.0
+    n_bends = max(2, int(width / half_wavelength) + 1)
+
+    # Generate centerline using circular arcs
+    centerline_points: list[tuple[float, float]] = []
+    current_x = 0.0
+    current_y = float(height) / 2.0
+    current_direction = 0.0  # radians, 0 = downstream (+x axis)
+
+    # Add starting point
+    centerline_points.append((current_x, current_y))
+
+    for i in range(n_bends):
+        # Add per-bend variation to radius (±15%)
+        R = base_radius * rng.uniform(0.85, 1.15)
+
+        # Compute arc angle from geometry
+        arc_angle = utils.compute_arc_angle(wavelength, R)
+        # Clamp to reasonable range (30° to 144°)
+        arc_angle = float(np.clip(arc_angle, pi / 6, pi * 0.8))
+
+        # Alternate left/right bends
+        sign = 1 if i % 2 == 0 else -1
+
+        # Generate arc points
+        arc_pts = utils.generate_circular_arc(
+            (current_x, current_y),
+            R,
+            arc_angle,
+            sign,
+            current_direction,
+            num_points=max(15, int(half_wavelength / 2)),
+        )
+
+        # Keep points that advance in x and stay within bounds
+        for pt in arc_pts[1:]:  # Skip first point (same as current position)
+            px, py = float(pt[0]), float(pt[1])
+            if px > current_x and 0 <= px < width:
+                # Soft-clamp y to stay within image bounds
+                py = float(np.clip(py, height * 0.1, height * 0.9))
+                centerline_points.append((px, py))
+                current_x = px
+                current_y = py
+
+        # Update direction for next bend based on last segment
+        if len(arc_pts) > 1:
+            last_seg = arc_pts[-1] - arc_pts[-2]
+            current_direction = float(np.arctan2(last_seg[1], last_seg[0]))
+
+        # Stop if we've reached the end
+        if current_x >= width - 1:
+            break
+
+    # Extend to reach full width if needed
+    if current_x < width - 1:
+        centerline_points.append((float(width - 1), current_y))
+
+    # Handle degenerate case
+    if len(centerline_points) < 2:
+        fallback = np.full(width, height / 2.0, dtype=np.float32)
+        return fallback, {"error": True, "reason": "insufficient_points"}
+
+    # Convert to regular x-spacing via interpolation
+    points_arr = np.array(centerline_points, dtype=np.float64)
+    xs = np.arange(width, dtype=np.float64)
+    centerline = np.interp(xs, points_arr[:, 0], points_arr[:, 1])
+
+    # Final boundary clamp
+    centerline = np.clip(centerline, height * 0.1, height * 0.9)
+    centerline = centerline.astype(np.float32)
+
+    # Measure validation metrics
+    measured_wavelength = utils.measure_wavelength(centerline)
+    measured_sinuosity = utils.measure_sinuosity(centerline, float(width - 1))
+    median_rc, mean_rc = utils.measure_radius_of_curvature(centerline)
+
+    metrics = {
+        "wavelength_ratio": measured_wavelength / channel_width,
+        "curvature_ratio": mean_rc / channel_width if mean_rc != float("inf") else float("inf"),
+        "sinuosity": measured_sinuosity,
+        "target_wavelength_ratio": k,
+        "target_curvature_ratio": m,
+    }
+
+    return centerline, metrics
+
+
 def meander_variable_channel(
     centerline: Array,
     shape: Tuple[int, int] | Array,
@@ -268,7 +525,11 @@ def meander_variable_channel(
     width_max: float,
     rng: Optional[np.random.Generator] = None,
 ) -> Array:
-    """Variable bankfull width along belt (anchor-fluvial-variable-width)."""
+    """Variable bankfull width along belt (anchor-fluvial-variable-width).
+
+    NOTE: This is the LEGACY implementation using arbitrary interpolation.
+    Use meander_variable_channel_curvature() for physics-based width variation.
+    """
 
     rng = rng or utils.seeded_rng(31415)
     if isinstance(shape, np.ndarray):
@@ -294,8 +555,82 @@ def meander_variable_channel(
     return mask
 
 
+def meander_variable_channel_curvature(
+    centerline: Array,
+    shape: Tuple[int, int],
+    base_width: float,
+    rng: np.random.Generator,
+    *,
+    variation_range: Tuple[float, float] = (0.15, 0.30),
+) -> Array:
+    """Variable width driven by curvature (anchor-fluvial-variable-width-curvature).
+
+    Implements physics-based width variation:
+        C1: Channel is WIDER in bends, NARROWER in straights
+        C2: Width variation is ±15-30% of mean width
+
+    Physics: In meander bends, flow decelerates due to increased path length
+    and energy dissipation against centrifugal forces. This lower velocity
+    reduces transport capacity, causing deposition that widens the channel.
+    Straight sections maintain higher velocity and narrower cross-section.
+
+    Args:
+        centerline: 1D array of y-coordinates at each x position
+        shape: (height, width) of output mask
+        base_width: Mean bankfull channel width in pixels
+        rng: Random number generator
+        variation_range: Range for width variation as fraction of base_width
+
+    Returns:
+        Channel mask with curvature-driven width variation
+    """
+    height, width = shape
+
+    # Compute local curvature along centerline
+    curvature = utils.compute_local_curvature(centerline, sigma=3.0)
+
+    # Normalize curvature to [0, 1] range
+    max_curv = np.abs(curvature).max() + 1e-9
+    curvature_normalized = np.abs(curvature) / max_curv
+
+    # Sample variation scale for this realization
+    variation_scale = rng.uniform(*variation_range)
+
+    # Width increases with curvature magnitude
+    # In bends (high curvature): width = base + variation
+    # In straights (low curvature): width = base - small_amount
+    width_increase = variation_scale * base_width * curvature_normalized
+
+    # Slight reduction in straight sections for contrast
+    straight_reduction = variation_scale * base_width * 0.3 * (1 - curvature_normalized)
+
+    width_profile = base_width + width_increase - straight_reduction
+    width_profile = np.clip(width_profile, base_width * 0.7, base_width * 1.5)
+
+    # Smooth the width profile to avoid abrupt changes
+    sigma = max(3.0, base_width / 4.0)
+    width_profile = ndimage.gaussian_filter1d(width_profile, sigma=sigma)
+
+    # Create mask with variable widths
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    center = centerline[None, :]
+    half_width = (width_profile / 2.0).astype(np.float32)[None, :]
+
+    # Smooth transition at channel edges for more realistic rendering
+    dist_from_center = np.abs(rows - center)
+    # Sigmoid-like falloff at edges
+    edge_zone = half_width * 0.15
+    mask = np.clip(1.0 - (dist_from_center - half_width + edge_zone) / (edge_zone * 2), 0.0, 1.0)
+
+    return mask.astype(np.float32)
+
+
 def add_levees(chan: Array, iterations: int) -> Array:
-    """Simulate levee rims as a dilation/gaussian rim (anchor-fluvial-levees)."""
+    """Simulate levee rims as a dilation/gaussian rim (anchor-fluvial-levees).
+
+    NOTE: This is the LEGACY implementation using Gaussian blur.
+    Use add_levees_exponential() for physics-based exponential decay profile.
+    """
 
     iterations = max(1, iterations)
     dilated = ndimage.grey_dilation(chan, size=(iterations, iterations))
@@ -304,8 +639,157 @@ def add_levees(chan: Array, iterations: int) -> Array:
     return levees.astype(np.float32)
 
 
+def add_levees_exponential(
+    channel_mask: Array,
+    channel_width: float,
+    rng: np.random.Generator,
+    *,
+    h0: float = 1.0,
+    decay_length_range: Tuple[float, float] = (5.0, 15.0),
+    extent_range: Tuple[float, float] = (3.0, 5.0),
+) -> Array:
+    """Create levees with exponential decay profile (anchor-fluvial-levees-exponential).
+
+    Implements physics-based levee generation:
+        L1: h_levee(x) = h0 × exp(-x / L_d)
+        L2: Levees extend to ~3-5× channel width from bank
+
+    Physics: Natural levees form when floodwater spills over channel banks.
+    Coarse sediment settles immediately (high h0 near channel), while finer
+    particles travel further before depositing (exponential tail). This creates
+    the characteristic wedge-shaped profile steeper than a Gaussian bell.
+
+    Args:
+        channel_mask: Binary mask of channel
+        channel_width: Mean channel width in pixels
+        rng: Random number generator
+        h0: Maximum levee height at channel edge (normalized, default 1.0)
+        decay_length_range: L_d multiplier range (× channel_width, default 5-15)
+        extent_range: Max extent multiplier range (× channel_width, default 3-5)
+
+    Returns:
+        Levee mask with exponential decay profile
+    """
+    height, width = channel_mask.shape
+
+    # Sample decay length and extent
+    decay_multiplier = rng.uniform(*decay_length_range)
+    decay_length = decay_multiplier * channel_width
+    decay_length = max(decay_length, 1.0)  # Prevent division by zero
+
+    extent_multiplier = rng.uniform(*extent_range)
+    max_extent = extent_multiplier * channel_width
+
+    # Compute distance from channel
+    dist = utils.distance_to_mask(channel_mask >= 0.5)
+
+    # Exponential decay: h(x) = h0 * exp(-x / L_d)
+    levee = h0 * np.exp(-dist / decay_length)
+
+    # Levee is adjacent to channel, not in channel
+    levee = levee * (channel_mask < 0.3)
+
+    # Levees extend only to max_extent
+    levee = levee * (dist < max_extent)
+
+    # Add subtle variation along the channel for natural appearance
+    variation = rng.uniform(0.85, 1.0, size=(1, width))
+    variation = ndimage.gaussian_filter1d(variation, sigma=channel_width / 4)
+    levee = levee * variation
+
+    return np.clip(levee, 0.0, 1.0).astype(np.float32)
+
+
+def add_point_bars(
+    centerline: Array,
+    channel_mask: Array,
+    channel_width: float,
+    rng: np.random.Generator,
+    *,
+    extent_range: Tuple[float, float] = (1.5, 2.0),
+    curvature_threshold: float = 0.001,
+) -> Array:
+    """Create point bar deposits on inner bank of meander bends (anchor-fluvial-point-bars).
+
+    Implements physics-based point bar generation:
+        P1: Point bars form ONLY on inner bank of bends (opposite sign of curvature)
+        P2: Point bar extent = 1.5-2× channel width from inner bank edge
+
+    Physics: Helicoidal flow in meander bends creates secondary circulation where:
+        - Surface flow moves toward outer bank (cutbank erosion)
+        - Near-bed flow moves toward inner bank (point bar deposition)
+        - Sediment accumulates on inner bank, creating characteristic sandy deposits
+
+    Args:
+        centerline: 1D array of y-coordinates at each x position
+        channel_mask: 2D binary/float mask of channel (1.0 inside channel)
+        channel_width: Average channel width in pixels
+        rng: Random number generator
+        extent_range: Range for point bar extent as multiple of channel_width
+        curvature_threshold: Minimum |curvature| to consider as a bend
+
+    Returns:
+        Point bar mask with intensity decreasing away from channel edge
+    """
+    height, width = channel_mask.shape
+    point_bar_mask = np.zeros((height, width), dtype=np.float32)
+
+    # Compute local curvature along centerline
+    curvature = utils.compute_local_curvature(centerline, sigma=3.0)
+
+    # Sample base extent for this realization
+    base_extent_mult = rng.uniform(*extent_range)
+
+    # Process each column
+    for x in range(width):
+        curv = curvature[x]
+
+        # Skip straight sections (no point bar in straights)
+        if abs(curv) < curvature_threshold:
+            continue
+
+        # Determine inner bank side based on curvature sign:
+        # Positive curvature = bending upward (concave up) = inner bank is BELOW centerline
+        # Negative curvature = bending downward (concave down) = inner bank is ABOVE centerline
+        # inner_side: +1 means inner bank is above (y > centerline), -1 means below
+        inner_side = -1 if curv > 0 else 1
+
+        # Scale extent by curvature magnitude (more curvature = larger bar)
+        curvature_factor = min(abs(curv) * channel_width * 8.0, 1.0)
+        bar_extent = base_extent_mult * channel_width * (0.7 + 0.3 * curvature_factor)
+
+        y_center = centerline[x]
+        half_channel = channel_width / 2.0
+
+        # Generate point bar for this column
+        for y in range(height):
+            # Signed distance from centerline (positive in inner_side direction)
+            offset = (y - y_center) * inner_side
+
+            # Point bar starts at inner channel edge and extends outward
+            if half_channel < offset < half_channel + bar_extent:
+                # Normalized distance into point bar (0 at channel edge, 1 at outer limit)
+                normalized_dist = (offset - half_channel) / bar_extent
+                # Intensity decreases with distance (fining-outward pattern)
+                intensity = (1.0 - normalized_dist**0.6) * 0.85
+                point_bar_mask[y, x] = max(point_bar_mask[y, x], intensity)
+
+    # Apply Gaussian smoothing to reduce pixelation
+    point_bar_mask = ndimage.gaussian_filter(point_bar_mask, sigma=2.0)
+
+    # Ensure no overlap with channel
+    point_bar_mask = point_bar_mask * (channel_mask < 0.3)
+
+    return np.clip(point_bar_mask, 0.0, 1.0).astype(np.float32)
+
+
 def add_scroll_bars(chan: Array, lambda_px: float) -> Array:
-    """Apply cosine banding tied to channel distance (anchor-fluvial-scroll-bars)."""
+    """Apply cosine banding tied to channel distance (anchor-fluvial-scroll-bars).
+
+    NOTE: This is the LEGACY implementation that incorrectly applies scroll bars
+    everywhere around the channel (including cutbanks). Use add_scroll_bars_physics()
+    for geologically correct behavior that confines scroll bars to point bar regions.
+    """
 
     if lambda_px <= 0:
         return np.zeros_like(chan)
@@ -315,13 +799,115 @@ def add_scroll_bars(chan: Array, lambda_px: float) -> Array:
     return np.clip(scroll, 0.0, 1.0).astype(np.float32)
 
 
+def add_scroll_bars_physics(
+    centerline: Array,
+    point_bar_mask: Array,
+    channel_width: float,
+    rng: np.random.Generator,
+    *,
+    spacing_range: Tuple[float, float] = (0.05, 0.15),
+) -> Array:
+    """Create scroll bar pattern within point bars only (anchor-fluvial-scroll-bars-physics).
+
+    Implements physics-based scroll bar generation:
+        P3: Scroll bars are arcuate ridges marking successive point bar growth
+        - Concentric arcs following bend shape
+        - Spacing reflects episodic lateral accretion
+        - Confined to inner bank (point bar) regions ONLY
+
+    Physics: Scroll bars form as the channel migrates laterally, leaving behind
+    arcuate ridges of coarser sediment. They record the history of point bar
+    growth and should ONLY appear on the depositional (inner) bank.
+
+    Args:
+        centerline: 1D array of y-coordinates at each x position
+        point_bar_mask: 2D mask of point bar regions (from add_point_bars)
+        channel_width: Average channel width in pixels
+        rng: Random number generator
+        spacing_range: Range for scroll spacing as fraction of channel width (default 5-15%)
+
+    Returns:
+        Scroll bar mask with periodic ridges confined to point bar regions
+    """
+    height, width = point_bar_mask.shape
+    scroll_mask = np.zeros((height, width), dtype=np.float32)
+
+    # Only process where point bars exist
+    if point_bar_mask.max() < 0.1:
+        return scroll_mask
+
+    # Compute curvature for direction information
+    curvature = utils.compute_local_curvature(centerline, sigma=3.0)
+
+    # Scroll bar spacing (fraction of channel width)
+    base_spacing = rng.uniform(*spacing_range) * channel_width
+    base_spacing = max(3.0, base_spacing)  # At least 3 pixels
+
+    # Create coordinate grids
+    yy = np.arange(height, dtype=np.float32)[:, None]
+    center = centerline[None, :]
+    half_channel = channel_width / 2.0
+
+    # Distance from centerline (positive = above, negative = below)
+    dist_from_center = yy - center
+
+    # Process each column where point bars exist
+    for x in range(width):
+        col_pb = point_bar_mask[:, x]
+        if col_pb.max() < 0.1:
+            continue
+
+        curv = curvature[x]
+
+        # Determine inner bank direction (where point bar is)
+        # Positive curvature = inner bank below; Negative = inner bank above
+        if abs(curv) > 1e-6:
+            inner_side = -1 if curv > 0 else 1
+        else:
+            # In straight sections, use the point bar mask to determine direction
+            pb_centroid = (np.arange(height) * col_pb).sum() / (col_pb.sum() + 1e-8)
+            inner_side = 1 if pb_centroid > centerline[x] else -1
+
+        # Distance from channel edge on inner side
+        signed_dist = dist_from_center[:, x] * inner_side
+        dist_from_edge = signed_dist - half_channel
+        dist_from_edge = np.clip(dist_from_edge, 0, None)
+
+        # Add per-column phase variation for natural appearance
+        phase = rng.uniform(0, 0.5 * np.pi)  # Small phase jitter
+
+        # Scroll bar ridges: cosine pattern based on distance from channel edge
+        scroll_phase = (dist_from_edge / base_spacing) * 2 * np.pi + phase
+        scroll_intensity = 0.5 * (np.cos(scroll_phase) + 1.0)
+
+        # Apply only within point bar region
+        scroll_mask[:, x] = np.maximum(
+            scroll_mask[:, x],
+            scroll_intensity * col_pb * 0.85
+        )
+
+    # Add along-channel variation (ridges aren't perfectly continuous)
+    variation = rng.uniform(0.7, 1.0, size=(1, width))
+    scroll_mask *= variation
+
+    # Light smoothing to reduce pixelation
+    scroll_mask = ndimage.gaussian_filter(scroll_mask, sigma=0.8)
+
+    return np.clip(scroll_mask, 0.0, 1.0).astype(np.float32)
+
+
 def add_oxbow(
     centerline: Array,
     shape: Tuple[int, int] | Array,
     neck_tol: float,
     rng: Optional[np.random.Generator] = None,
 ) -> Array:
-    """Seed oxbow scars adjacent to neck cutoffs (anchor-fluvial-oxbow)."""
+    """Seed oxbow scars adjacent to neck cutoffs (anchor-fluvial-oxbow).
+
+    NOTE: This is the LEGACY implementation that places random circles.
+    Use add_oxbow_physics() for geologically correct behavior that creates
+    oxbows only at neck cutoff locations with meander-loop shapes.
+    """
 
     rng = rng or utils.seeded_rng(2718)
     if isinstance(shape, np.ndarray):
@@ -342,6 +928,154 @@ def add_oxbow(
     return mask
 
 
+def add_oxbow_physics(
+    centerline: Array,
+    channel_mask: Array,
+    channel_width: float,
+    rng: np.random.Generator,
+    *,
+    cutoff_multiplier: float = 1.0,
+    min_loop_length: int = 50,
+) -> Tuple[Array, list]:
+    """Create oxbow lakes at neck cutoff locations (anchor-fluvial-oxbow-physics).
+
+    Implements physics-based oxbow generation:
+        O1: Cutoff occurs when neck_distance < channel_width
+        O2: Oxbow shape matches abandoned meander loop (not circles!)
+        O3: Oxbow location determined by geometry meeting cutoff criterion
+
+    Physics: Neck cutoff occurs when lateral erosion brings two parts of a meander
+    bend close enough that the river breaks through. The abandoned loop becomes
+    an oxbow lake, preserving the characteristic horseshoe shape.
+
+    Args:
+        centerline: 1D array of y-coordinates at each x position
+        channel_mask: 2D binary/float mask of channel
+        channel_width: Average channel width in pixels
+        rng: Random number generator
+        cutoff_multiplier: Multiplier for cutoff threshold (default 1.0 = channel_width)
+        min_loop_length: Minimum x-distance for a valid meander loop
+
+    Returns:
+        oxbow_mask: Combined mask of all oxbow lakes
+        cutoff_locations: List of dicts with cutoff metadata
+    """
+    height, width = channel_mask.shape
+    oxbow_mask = np.zeros((height, width), dtype=np.float32)
+    cutoff_locations: list = []
+
+    cutoff_threshold = channel_width * cutoff_multiplier
+    min_loop_length = max(min_loop_length, int(channel_width * 2))
+
+    # Scan for potential neck cutoffs
+    x1 = 0
+    while x1 < width - min_loop_length:
+        y1 = centerline[x1]
+
+        # Look ahead for neck cutoff opportunity
+        found_cutoff = False
+        max_lookahead = min(x1 + int(20 * channel_width), width)
+
+        for x2 in range(x1 + min_loop_length, max_lookahead):
+            y2 = centerline[x2]
+            neck_distance = abs(y1 - y2)
+
+            # Check cutoff criterion: neck narrower than channel width
+            if neck_distance < cutoff_threshold:
+                # Found potential cutoff! Measure loop amplitude
+                loop_segment = centerline[x1:x2]
+                loop_amplitude = float(np.max(np.abs(loop_segment - y1)))
+
+                # Only create oxbow if loop is significant (amplitude > channel_width)
+                if loop_amplitude > channel_width:
+                    # Create oxbow from abandoned meander loop shape
+                    oxbow = _create_oxbow_from_loop(
+                        loop_segment, x1, x2, y1, y2,
+                        channel_width, height, width, rng
+                    )
+                    oxbow_mask = np.maximum(oxbow_mask, oxbow)
+
+                    cutoff_locations.append({
+                        "x1": x1,
+                        "x2": x2,
+                        "neck_distance": float(neck_distance),
+                        "loop_amplitude": loop_amplitude,
+                        "loop_length": x2 - x1,
+                    })
+
+                    # Skip past this cutoff
+                    x1 = x2
+                    found_cutoff = True
+                    break
+
+        if not found_cutoff:
+            x1 += int(channel_width)  # Step forward
+
+    # Apply clay plug infilling effect (oxbows partially fill with sediment)
+    if oxbow_mask.max() > 0:
+        dist = utils.distance_to_mask(oxbow_mask > 0.5)
+        # Infill from edges creates more realistic sediment pattern
+        infill = np.exp(-dist / (channel_width * 0.3))
+        oxbow_mask = oxbow_mask * 0.7 + infill * 0.3 * (oxbow_mask > 0.1)
+        oxbow_mask = np.clip(oxbow_mask, 0.0, 1.0)
+
+    return oxbow_mask.astype(np.float32), cutoff_locations
+
+
+def _create_oxbow_from_loop(
+    loop_centerline: Array,
+    x1: int,
+    x2: int,
+    y1: float,
+    y2: float,
+    channel_width: float,
+    height: int,
+    width: int,
+    rng: np.random.Generator,
+) -> Array:
+    """Create an oxbow mask from an abandoned meander loop segment.
+
+    Args:
+        loop_centerline: Y-coordinates of the meander loop being abandoned
+        x1, x2: Start and end x-coordinates of the loop
+        y1, y2: Y-coordinates at the cutoff points
+        channel_width: Active channel width
+        height, width: Image dimensions
+        rng: Random number generator
+
+    Returns:
+        Binary mask of the oxbow lake following the loop shape
+    """
+    oxbow = np.zeros((height, width), dtype=np.float32)
+
+    # Oxbow is narrower than active channel (silting up over time)
+    oxbow_width = channel_width * rng.uniform(0.3, 0.5)
+    half_width = oxbow_width / 2.0
+
+    # Offset the oxbow slightly from current channel position
+    # (channel has migrated since cutoff)
+    offset = rng.uniform(-channel_width * 0.3, channel_width * 0.3)
+
+    # Trace the abandoned loop shape
+    for i, y_center in enumerate(loop_centerline):
+        x = x1 + i
+        if x >= width:
+            break
+
+        y_center_offset = y_center + offset
+
+        y_min = int(max(0, y_center_offset - half_width))
+        y_max = int(min(height, y_center_offset + half_width + 1))
+
+        if y_min < y_max:
+            oxbow[y_min:y_max, x] = 1.0
+
+    # Smooth the oxbow edges for natural appearance
+    oxbow = ndimage.gaussian_filter(oxbow, sigma=1.5)
+
+    return oxbow
+
+
 def compose_meandering(
     gray: Array,
     masks: Dict[str, Array],
@@ -354,9 +1088,13 @@ def compose_meandering(
     noise = rng.normal(0.0, noise_scale, size=gray.shape).astype(np.float32)
     blended = np.clip(gray + noise, 0.0, None)
     analog = _normalize(blended)
-    normalized_masks = {
-        name: np.clip(mask, 0.0, 1.0).astype(np.float32) for name, mask in masks.items()
-    }
+    normalized_masks = {}
+    for name, mask in masks.items():
+        if isinstance(mask, np.ndarray):
+            normalized_masks[name] = np.clip(mask, 0.0, 1.0).astype(np.float32)
+        else:
+            # Pass through metadata (lists, dicts, etc.) unchanged
+            normalized_masks[name] = mask
     return analog, normalized_masks
 
 
@@ -372,9 +1110,13 @@ def compose_braided(
     noise = rng.normal(0.0, noise_scale, size=gray.shape).astype(np.float32)
     blended = np.clip(gray + noise, 0.0, None)
     analog = _normalize(blended)
-    normalized_masks = {
-        name: np.clip(mask, 0.0, 1.0).astype(np.float32) for name, mask in masks.items()
-    }
+    normalized_masks = {}
+    for name, mask in masks.items():
+        if isinstance(mask, np.ndarray):
+            normalized_masks[name] = np.clip(mask, 0.0, 1.0).astype(np.float32)
+        else:
+            # Pass through metadata (lists, dicts, etc.) unchanged
+            normalized_masks[name] = mask
     return analog, normalized_masks
 
 
@@ -400,7 +1142,11 @@ def braided_threads(
     mean_width: float,
     rng: np.random.Generator,
 ) -> tuple[list[Array], list[dict], list[Array]]:
-    """Generate braided threads (anchor-fluvial-braided-threads)."""
+    """Generate braided threads (anchor-fluvial-braided-threads).
+
+    NOTE: This is the LEGACY implementation using parallel sinusoidal threads.
+    Use braided_network() for physics-based bifurcation-confluence dynamics.
+    """
 
     if not 3 <= thread_count <= 9:
         raise ValueError("thread_count must be between 3 and 9 for braided belts")
@@ -424,6 +1170,224 @@ def braided_threads(
         centerlines.append(center.astype(np.float32))
         thread_info.append({"width_px": width_px, "drift_px": float(amp)})
     return thread_masks, thread_info, centerlines
+
+
+def braided_network(
+    height: int,
+    width: int,
+    initial_channel_width: float,
+    rng: np.random.Generator,
+    *,
+    bifurcation_spacing_range: Tuple[float, float] = (4.0, 5.0),
+    bar_aspect_ratio: float = 5.0,
+    bifurcation_probability: float = 0.6,
+    confluence_distance: float = 2.0,
+    initial_channel_count: int = 2,
+) -> Tuple[Array, Array, List[dict]]:
+    """Generate braided network with bifurcation-confluence dynamics (anchor-fluvial-braided-network).
+
+    Implements physics-based braided river generation:
+        B2: Confluence-bifurcation spacing = k × W, k ∈ [4, 5]
+        B3: Channels SPLIT and MERGE, not run parallel
+        B4: Bar aspect ratio L/W ≈ 5:1
+        B5: Bars form at BIFURCATION POINTS
+
+    Physics: Braided rivers form when sediment supply exceeds transport capacity,
+    causing channel instability. Channels bifurcate around growing bars (bedload
+    deposition) and merge when flow reconcentrates. The network is dynamic,
+    not static parallel threads.
+
+    Args:
+        height, width: Image dimensions
+        initial_channel_width: Mean channel width in pixels
+        rng: Random number generator
+        bifurcation_spacing_range: Multiplier range for bifurcation spacing (× width)
+        bar_aspect_ratio: Length/width ratio of bars (default 5:1)
+        bifurcation_probability: Probability of bifurcation when spacing criterion met
+        confluence_distance: Multiplier for confluence distance (× width)
+        initial_channel_count: Number of channels to start with
+
+    Returns:
+        channel_mask: Combined channel network mask
+        bar_mask: Mid-channel and braid bar mask
+        network_metadata: List of bifurcation/confluence events
+    """
+    channel_mask = np.zeros((height, width), dtype=np.float32)
+    bar_mask = np.zeros((height, width), dtype=np.float32)
+    network_metadata: List[dict] = []
+
+    # Bifurcation spacing
+    spacing_multiplier = rng.uniform(*bifurcation_spacing_range)
+    bifurcation_spacing = spacing_multiplier * initial_channel_width
+
+    # Start with a few channels spread across the belt
+    channels: List[BraidedChannel] = []
+    belt_top = height * 0.25
+    belt_bottom = height * 0.75
+    belt_height = belt_bottom - belt_top
+
+    for i in range(initial_channel_count):
+        y_pos = belt_top + belt_height * (i + 0.5) / initial_channel_count
+        channels.append(BraidedChannel(
+            y=y_pos,
+            width=initial_channel_width * rng.uniform(0.8, 1.0),
+            flow=1.0 / initial_channel_count,
+        ))
+
+    distance_since_event = rng.uniform(0, bifurcation_spacing * 0.5)
+    x = 0
+
+    while x < width:
+        distance_since_event += 1.0
+
+        # Check for bifurcations
+        new_channels: List[BraidedChannel] = []
+        bifurcated_indices: set = set()
+
+        if distance_since_event >= bifurcation_spacing:
+            for idx, ch in enumerate(channels):
+                if not ch.active:
+                    continue
+                if rng.random() < bifurcation_probability and ch.width > 8:
+                    # BIFURCATION: channel splits around a bar
+                    bar_length = rng.uniform(4, 6) * ch.width
+                    bar_width = bar_length / bar_aspect_ratio
+
+                    # Create bar at bifurcation point
+                    bar = _create_braided_bar(
+                        x, ch.y, bar_length, bar_width, height, width, rng
+                    )
+                    bar_mask = np.maximum(bar_mask, bar)
+
+                    # Split into two channels around bar
+                    offset = bar_width * 0.6 + ch.width * 0.3
+                    flow_split = rng.uniform(0.35, 0.65)
+
+                    ch1 = BraidedChannel(
+                        y=ch.y - offset,
+                        width=ch.width * rng.uniform(0.55, 0.65),
+                        flow=ch.flow * flow_split,
+                    )
+                    ch2 = BraidedChannel(
+                        y=ch.y + offset,
+                        width=ch.width * rng.uniform(0.50, 0.60),
+                        flow=ch.flow * (1 - flow_split),
+                    )
+
+                    # Clip to belt boundaries
+                    ch1.y = np.clip(ch1.y, belt_top + ch1.width, belt_bottom - ch1.width)
+                    ch2.y = np.clip(ch2.y, belt_top + ch2.width, belt_bottom - ch2.width)
+
+                    new_channels.extend([ch1, ch2])
+                    ch.active = False
+                    bifurcated_indices.add(idx)
+
+                    network_metadata.append({
+                        "event": "bifurcation",
+                        "x": x,
+                        "y": float(ch.y),
+                        "bar_length": float(bar_length),
+                        "bar_width": float(bar_width),
+                    })
+                    distance_since_event = 0
+
+        # Combine active channels
+        active_channels = [ch for ch in channels if ch.active] + new_channels
+
+        # Check for confluences (merge nearby channels)
+        merged: set = set()
+        for i, ch1 in enumerate(active_channels):
+            if i in merged or not ch1.active:
+                continue
+            for j, ch2 in enumerate(active_channels[i + 1:], i + 1):
+                if j in merged or not ch2.active:
+                    continue
+                if abs(ch1.y - ch2.y) < confluence_distance * initial_channel_width:
+                    # CONFLUENCE: merge channels
+                    total_flow = ch1.flow + ch2.flow + 1e-6
+                    merged_y = (ch1.y * ch1.flow + ch2.y * ch2.flow) / total_flow
+                    ch1.y = merged_y
+                    ch1.width = max(ch1.width, ch2.width) * 1.1
+                    ch1.flow = ch1.flow + ch2.flow
+                    ch2.active = False
+                    merged.add(j)
+
+                    network_metadata.append({
+                        "event": "confluence",
+                        "x": x,
+                        "y": float(merged_y),
+                    })
+
+        # Update channel positions with slight wandering
+        final_channels: List[BraidedChannel] = []
+        for ch in active_channels:
+            if ch.active:
+                ch.y += rng.normal(0, 0.3)
+                ch.y = np.clip(ch.y, belt_top + ch.width / 2, belt_bottom - ch.width / 2)
+                final_channels.append(ch)
+
+                # Draw channel segment
+                y_min = int(max(0, ch.y - ch.width / 2))
+                y_max = int(min(height, ch.y + ch.width / 2))
+                channel_mask[y_min:y_max, x] = 1.0
+
+        channels = final_channels if final_channels else channels
+        x += 1
+
+    # Smooth channel mask for natural appearance
+    channel_mask = ndimage.gaussian_filter(channel_mask, sigma=1.2)
+    channel_mask = np.clip(channel_mask, 0.0, 1.0)
+
+    return channel_mask.astype(np.float32), bar_mask.astype(np.float32), network_metadata
+
+
+def _create_braided_bar(
+    x: int,
+    y: float,
+    length: float,
+    bar_width: float,
+    height: int,
+    width: int,
+    rng: np.random.Generator,
+) -> Array:
+    """Create elongated bar with ~5:1 aspect ratio at bifurcation point.
+
+    Args:
+        x, y: Bifurcation point coordinates
+        length: Bar length in pixels (along flow direction)
+        bar_width: Bar width in pixels (cross-flow)
+        height, width: Image dimensions
+        rng: Random number generator
+
+    Returns:
+        Bar mask with tapered ends
+    """
+    bar = np.zeros((height, width), dtype=np.float32)
+
+    # Bar extends more downstream than upstream
+    half_length = length / 2.0
+    half_width = bar_width / 2.0
+
+    x_start = int(max(0, x - half_length * 0.3))
+    x_end = int(min(width, x + half_length * 0.7))
+
+    for xi in range(x_start, x_end):
+        # Tapered ends (elliptical cross-section)
+        dist_from_center = abs(xi - x) / (half_length + 1e-6)
+        dist_from_center = min(dist_from_center, 1.0)
+        local_width = half_width * np.sqrt(1 - dist_from_center ** 2)
+
+        y_min = int(max(0, y - local_width))
+        y_max = int(min(height, y + local_width + 1))
+
+        if y_min < y_max:
+            bar[y_min:y_max, xi] = 1.0
+
+    # Smooth for natural appearance
+    if bar.max() > 0:
+        bar = ndimage.gaussian_filter(bar, sigma=1.2)
+
+    return bar
 
 
 def seed_bars(

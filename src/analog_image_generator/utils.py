@@ -32,6 +32,13 @@ __all__ = [
     "mask_metadata",
     "palette_for_env",
     "PALETTES",
+    # Geometric helpers (physics-based generation)
+    "compute_local_curvature",
+    "compute_arc_angle",
+    "generate_circular_arc",
+    "measure_wavelength",
+    "measure_sinuosity",
+    "measure_radius_of_curvature",
 ]
 
 
@@ -212,6 +219,262 @@ def palette_for_env(env: str) -> list[dict[str, str]]:
     if env_key not in PALETTES:
         raise ValueError(f"Unknown environment palette: {env}")
     return [dict(entry) for entry in PALETTES[env_key]]
+
+
+# ---------------------------------------------------------------------------
+# Geometric helper functions for physics-based generation (anchor: geo-helpers)
+# ---------------------------------------------------------------------------
+
+
+def compute_local_curvature(centerline: Array, sigma: float = 2.0) -> Array:
+    """Compute local signed curvature along a centerline using finite differences.
+
+    The curvature formula for a plane curve y = f(x) is:
+        κ = d²y/dx² / (1 + (dy/dx)²)^(3/2)
+
+    Positive curvature indicates the curve bends upward (left turn in downstream
+    direction), negative indicates downward bend (right turn).
+
+    Args:
+        centerline: 1D array of y-coordinates at regular x-spacing
+        sigma: Gaussian smoothing sigma before differentiation (reduces noise)
+
+    Returns:
+        Array of signed curvature values at each x position
+    """
+    if centerline.ndim != 1:
+        raise ValueError("centerline must be 1D array of y-coordinates")
+    if len(centerline) < 3:
+        raise ValueError("centerline must have at least 3 points")
+
+    # Smooth to reduce noise before differentiation
+    if sigma > 0:
+        y = ndimage.gaussian_filter1d(centerline.astype(np.float64), sigma=sigma)
+    else:
+        y = centerline.astype(np.float64)
+
+    # First and second derivatives via central differences
+    dy = np.gradient(y)
+    d2y = np.gradient(dy)
+
+    # Curvature formula: κ = d²y/dx² / (1 + (dy/dx)²)^(3/2)
+    denom = (1.0 + dy**2) ** 1.5
+    # Avoid division by zero
+    denom = np.maximum(denom, 1e-10)
+    curvature = d2y / denom
+
+    return curvature.astype(np.float32)
+
+
+def compute_arc_angle(wavelength: float, radius: float) -> float:
+    """Compute the arc angle for a meander bend given wavelength and radius.
+
+    For a meander bend approximated as a circular arc, the relationship is:
+        λ/2 = R × sin(θ)   (half-wavelength spans chord of arc)
+
+    where θ is the arc half-angle. Solving: θ = arcsin(λ / (2R))
+
+    The full arc angle is 2θ.
+
+    Args:
+        wavelength: Meander wavelength (λ)
+        radius: Radius of curvature (R_c)
+
+    Returns:
+        Arc angle in radians (full arc, 2θ)
+    """
+    if wavelength <= 0 or radius <= 0:
+        raise ValueError("wavelength and radius must be positive")
+
+    ratio = wavelength / (2.0 * radius)
+    # Clamp to valid arcsin domain
+    ratio = np.clip(ratio, -1.0, 1.0)
+    half_angle = np.arcsin(ratio)
+
+    return float(2.0 * half_angle)
+
+
+def generate_circular_arc(
+    start_pos: tuple[float, float],
+    radius: float,
+    arc_angle: float,
+    sign: int,
+    initial_direction: float,
+    num_points: int = 50,
+) -> Array:
+    """Generate points along a circular arc for meander bend construction.
+
+    Creates a sequence of (x, y) points along a circular arc starting from
+    start_pos, with the specified radius and arc angle.
+
+    Args:
+        start_pos: Starting position (x, y)
+        radius: Arc radius (R_c)
+        arc_angle: Total arc angle in radians
+        sign: +1 for left bend, -1 for right bend
+        initial_direction: Initial downstream direction in radians (0 = +x axis)
+        num_points: Number of points to generate along arc
+
+    Returns:
+        Array of shape (num_points, 2) with (x, y) coordinates
+    """
+    if radius <= 0:
+        raise ValueError("radius must be positive")
+    if num_points < 2:
+        raise ValueError("num_points must be at least 2")
+
+    # Compute center of the arc circle
+    # Center is perpendicular to initial direction, offset by radius
+    perp_angle = initial_direction + sign * np.pi / 2
+    cx = start_pos[0] + radius * np.cos(perp_angle)
+    cy = start_pos[1] + radius * np.sin(perp_angle)
+
+    # Starting angle from center to start_pos
+    start_angle = np.arctan2(start_pos[1] - cy, start_pos[0] - cx)
+
+    # Generate arc angles (direction of sweep depends on sign)
+    # Positive sign (left turn) → counterclockwise sweep (increasing angles)
+    # Negative sign (right turn) → clockwise sweep (decreasing angles)
+    angles = np.linspace(0, sign * arc_angle, num_points)
+    arc_angles = start_angle + angles
+
+    # Compute points along the arc
+    points = np.zeros((num_points, 2), dtype=np.float32)
+    points[:, 0] = cx + radius * np.cos(arc_angles)
+    points[:, 1] = cy + radius * np.sin(arc_angles)
+
+    return points
+
+
+def measure_wavelength(centerline: Array, min_prominence: float = 0.1) -> float:
+    """Measure the dominant meander wavelength from a centerline.
+
+    Uses zero-crossing detection to identify meander bends, then computes
+    the average distance between successive zero-crossings (half-wavelength)
+    and doubles it for full wavelength.
+
+    Args:
+        centerline: 1D array of y-coordinates (assumed mean-subtracted or centered)
+        min_prominence: Minimum prominence for peak detection (fraction of range)
+
+    Returns:
+        Estimated wavelength in pixels (x-spacing units)
+    """
+    if centerline.ndim != 1:
+        raise ValueError("centerline must be 1D array")
+    if len(centerline) < 4:
+        raise ValueError("centerline must have at least 4 points")
+
+    # Center the signal
+    y = centerline - np.mean(centerline)
+
+    # Find zero-crossings
+    crossings = np.where(np.diff(np.signbit(y)))[0]
+
+    if len(crossings) < 2:
+        # Not enough crossings - return full length as fallback
+        return float(len(centerline))
+
+    # Distances between successive crossings (half-wavelengths)
+    half_wavelengths = np.diff(crossings)
+
+    # Filter out very short segments (noise)
+    min_half_wl = len(centerline) * 0.05  # At least 5% of total length
+    valid = half_wavelengths > min_half_wl
+
+    if not np.any(valid):
+        return float(len(centerline))
+
+    # Average half-wavelength, doubled for full wavelength
+    mean_half_wl = float(np.mean(half_wavelengths[valid]))
+    return 2.0 * mean_half_wl
+
+
+def measure_sinuosity(centerline: Array, straight_length: float | None = None) -> float:
+    """Measure sinuosity of a centerline: path_length / straight_line_distance.
+
+    Sinuosity S = 1.0 for straight channels, S > 1.5 typically indicates
+    meandering. The physics-based constraint is S ∈ [1.5, 3.0] for meandering.
+
+    Args:
+        centerline: 1D array of y-coordinates at unit x-spacing
+        straight_length: Override for straight-line distance (defaults to len-1)
+
+    Returns:
+        Sinuosity ratio (≥ 1.0)
+    """
+    if centerline.ndim != 1:
+        raise ValueError("centerline must be 1D array")
+    if len(centerline) < 2:
+        raise ValueError("centerline must have at least 2 points")
+
+    n = len(centerline)
+
+    # Path length: sum of segment lengths
+    # At unit x-spacing, segment i has length sqrt(1 + (y[i+1]-y[i])²)
+    dy = np.diff(centerline)
+    segment_lengths = np.sqrt(1.0 + dy**2)
+    path_length = float(np.sum(segment_lengths))
+
+    # Straight-line distance (default: horizontal extent = n-1)
+    if straight_length is None:
+        # Euclidean distance from first to last point
+        dx = float(n - 1)
+        dy_total = float(centerline[-1] - centerline[0])
+        straight_length = np.sqrt(dx**2 + dy_total**2)
+        # Avoid division by zero for very short centerlines
+        straight_length = max(straight_length, 1e-10)
+
+    return path_length / straight_length
+
+
+def measure_radius_of_curvature(
+    centerline: Array, sigma: float = 2.0
+) -> tuple[float, float]:
+    """Measure radius of curvature statistics from a centerline.
+
+    Computes the local curvature at each point, then returns statistics
+    of the radius of curvature R_c = 1/|κ| at bend apices (local maxima
+    of |curvature|).
+
+    Args:
+        centerline: 1D array of y-coordinates
+        sigma: Smoothing sigma for curvature computation
+
+    Returns:
+        Tuple of (median_Rc, mean_Rc) in pixels
+    """
+    if centerline.ndim != 1:
+        raise ValueError("centerline must be 1D array")
+    if len(centerline) < 5:
+        raise ValueError("centerline must have at least 5 points")
+
+    curvature = compute_local_curvature(centerline, sigma=sigma)
+    abs_curvature = np.abs(curvature)
+
+    # Find local maxima of |curvature| (bend apices)
+    # A point is a local max if it's greater than both neighbors
+    peaks = []
+    for i in range(1, len(abs_curvature) - 1):
+        if abs_curvature[i] > abs_curvature[i - 1] and abs_curvature[i] > abs_curvature[i + 1]:
+            if abs_curvature[i] > 1e-6:  # Skip near-straight segments
+                peaks.append(abs_curvature[i])
+
+    if not peaks:
+        # Fallback: use all non-zero curvatures
+        nonzero = abs_curvature[abs_curvature > 1e-6]
+        if len(nonzero) == 0:
+            # Straight line - infinite radius
+            return (float("inf"), float("inf"))
+        peaks = nonzero.tolist()
+
+    # Radius of curvature R_c = 1/|κ|
+    radii = [1.0 / k for k in peaks]
+
+    median_rc = float(np.median(radii))
+    mean_rc = float(np.mean(radii))
+
+    return (median_rc, mean_rc)
 
 
 def _validate_hw(height: int, width: int) -> None:

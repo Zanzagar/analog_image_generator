@@ -5041,5 +5041,785 @@
       "updated": "2025-12-04T20:23:11.890Z",
       "description": "Tasks for fluvial-realism-v1 context"
     }
+  },
+  "fluvial-realism-v2": {
+    "tasks": [
+      {
+        "id": "1",
+        "title": "Implement Geometric Helper Functions",
+        "description": "Create foundational helper functions for physics-based geometric computations including curvature calculation, arc generation, and measurement utilities that all downstream generator functions will depend on.",
+        "details": "Create a new module or extend utils.py with the following functions:\n\n```python\ndef compute_local_curvature(centerline: Array) -> Array:\n    \"\"\"Compute signed curvature using discrete derivative approximation.\n    κ = (x'y'' - y'x'') / (x'² + y'²)^(3/2)\n    For a 1D centerline y(x), simplifies to: κ ≈ d²y/dx² / (1 + (dy/dx)²)^(3/2)\n    Use np.gradient() for first/second derivatives with edge handling.\"\"\"\n    dy = np.gradient(centerline)\n    d2y = np.gradient(dy)\n    curvature = d2y / (1 + dy**2)**1.5\n    return curvature.astype(np.float32)\n\ndef compute_arc_angle(wavelength: float, radius: float) -> float:\n    \"\"\"Given wavelength λ and radius R, compute arc angle θ.\n    From geometry: λ/2 ≈ 2R·sin(θ/2) for half-wavelength.\n    Solve: θ = 2·arcsin(λ / (4R))\"\"\"\n    ratio = np.clip(wavelength / (4.0 * radius), -1.0, 1.0)\n    return 2.0 * np.arcsin(ratio)\n\ndef generate_circular_arc(\n    start_pos: tuple[float, float],\n    radius: float,\n    arc_angle: float,\n    sign: int,\n    initial_direction: float,\n    num_points: int = 50\n) -> Array:\n    \"\"\"Generate points along a circular arc.\n    Center of arc is perpendicular to initial_direction at distance R.\n    sign=+1 for left turn, sign=-1 for right turn.\"\"\"\n    # Compute arc center\n    perp_angle = initial_direction + sign * np.pi/2\n    cx = start_pos[0] + radius * np.cos(perp_angle)\n    cy = start_pos[1] + radius * np.sin(perp_angle)\n    # Starting angle from center to start_pos\n    start_angle = np.arctan2(start_pos[1] - cy, start_pos[0] - cx)\n    # Generate arc points\n    angles = np.linspace(start_angle, start_angle - sign * arc_angle, num_points)\n    xs = cx + radius * np.cos(angles)\n    ys = cy + radius * np.sin(angles)\n    return np.column_stack([xs, ys]).astype(np.float32)\n\ndef measure_wavelength(centerline: Array) -> float:\n    \"\"\"Measure average meander wavelength by detecting zero-crossings of curvature.\"\"\"\n    curvature = compute_local_curvature(centerline)\n    # Find zero crossings (inflection points)\n    zero_crossings = np.where(np.diff(np.sign(curvature)))[0]\n    if len(zero_crossings) < 2:\n        return float(len(centerline))\n    # Wavelength = 2× average distance between successive crossings\n    spacings = np.diff(zero_crossings)\n    return float(2.0 * np.mean(spacings))\n\ndef measure_sinuosity(centerline: Array, width: int) -> float:\n    \"\"\"Compute sinuosity S = channel_length / valley_length.\"\"\"\n    # Channel length: sum of segment lengths\n    xs = np.arange(len(centerline))\n    segments = np.sqrt(1 + np.diff(centerline)**2)  # dx=1\n    channel_length = float(np.sum(segments))\n    valley_length = float(width)\n    return channel_length / valley_length\n\ndef measure_radius_of_curvature(centerline: Array) -> tuple[float, float]:\n    \"\"\"Return (mean, min) radius of curvature at bend apexes.\"\"\"\n    curvature = compute_local_curvature(centerline)\n    # Find apex points (local maxima of |curvature|)\n    abs_curv = np.abs(curvature)\n    apex_mask = (abs_curv[1:-1] > abs_curv[:-2]) & (abs_curv[1:-1] > abs_curv[2:])\n    apex_indices = np.where(apex_mask)[0] + 1\n    if len(apex_indices) == 0:\n        return (float('inf'), float('inf'))\n    apex_curvatures = abs_curv[apex_indices]\n    radii = 1.0 / (apex_curvatures + 1e-9)\n    return (float(np.mean(radii)), float(np.min(radii)))\n```\n\nThese functions form the geometric foundation for physics-based generation. The curvature computation is particularly critical as it drives point bar placement, width variation, and scroll bar orientation.",
+        "testStrategy": "Unit tests validating:\n1. compute_local_curvature returns zero for straight line, positive for left-curving, negative for right-curving\n2. generate_circular_arc produces points on a circle with correct radius (verify distance from center)\n3. measure_wavelength on a known sinusoid matches 2π/frequency\n4. measure_sinuosity returns 1.0 for straight line, >1.5 for sinuous paths\n5. Round-trip test: generate arc with known R_c, measure_radius_of_curvature should recover R_c within 5%",
+        "priority": "high",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Implement Curvature Computation Function",
+            "description": "Create compute_local_curvature() function that calculates signed curvature using discrete derivative approximation with np.gradient() for a 1D centerline array.",
+            "dependencies": [],
+            "details": "Implement compute_local_curvature(centerline: Array) -> Array in utils.py using the formula κ ≈ d²y/dx² / (1 + (dy/dx)²)^(3/2). Use np.gradient() for first derivative dy, then np.gradient(dy) for second derivative d2y. Handle edge cases: (1) arrays shorter than 3 points should return zeros, (2) near-straight lines with tiny curvature should not cause numerical instability. Return dtype np.float32. Add to __all__ exports. Include docstring with anchor reference (anchor-fluvial-curvature-local).",
+            "status": "pending",
+            "testStrategy": "Unit tests: (1) Straight line y=constant returns zeros, (2) Parabola y=x² returns positive constant curvature, (3) y=-x² returns negative curvature, (4) Sinusoid has correct sign flips at inflection points, (5) Edge handling: length-1 and length-2 arrays don't crash.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 2,
+            "title": "Implement Arc Generation Functions",
+            "description": "Create compute_arc_angle() and generate_circular_arc() functions for computing arc geometry from wavelength/radius and generating points along circular arcs.",
+            "dependencies": [
+              1
+            ],
+            "details": "Add two functions to utils.py: (1) compute_arc_angle(wavelength: float, radius: float) -> float using θ = 2·arcsin(λ/(4R)) with np.clip for safety on the ratio. (2) generate_circular_arc(start_pos, radius, arc_angle, sign, initial_direction, num_points=50) -> Array that computes arc center perpendicular to initial_direction, generates angles via linspace, and returns (N,2) float32 array of [x,y] coordinates. Sign +1 = left turn, -1 = right turn. Handle edge cases: zero radius (return single point), very small arcs. Include docstrings with anchor references (anchor-fluvial-arc-angle, anchor-fluvial-arc-generation).",
+            "status": "pending",
+            "testStrategy": "Unit tests: (1) compute_arc_angle with known values (semicircle: λ=2R should give θ≈π), (2) generate_circular_arc produces N points all equidistant from computed center, (3) Arc endpoints match expected geometry for 90° and 180° arcs, (4) Sign parameter correctly flips turn direction, (5) Edge case: zero arc_angle returns start point only.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 3,
+            "title": "Implement Measurement Utility Functions",
+            "description": "Create measure_wavelength(), measure_sinuosity(), and measure_radius_of_curvature() functions for analyzing meandering channel geometry.",
+            "dependencies": [
+              1
+            ],
+            "details": "Add three measurement functions to utils.py: (1) measure_wavelength(centerline: Array) -> float: detect zero-crossings of curvature (inflection points) using np.sign changes, compute average spacing, return 2× mean spacing as wavelength. Handle <2 crossings by returning array length. (2) measure_sinuosity(centerline: Array, width: int) -> float: compute channel_length as sum of segment lengths √(1 + Δy²) where Δx=1, divide by valley_length (width parameter). (3) measure_radius_of_curvature(centerline: Array) -> tuple[float, float]: find apex points (local maxima of |curvature|), compute radii as 1/|κ| with epsilon for stability, return (mean, min). Handle no apexes by returning (inf, inf). Add docstrings with anchors (anchor-fluvial-wavelength, anchor-fluvial-sinuosity, anchor-fluvial-radius-curvature).",
+            "status": "pending",
+            "testStrategy": "Unit tests: (1) measure_wavelength on sin(2πx/λ) returns λ within 5%, (2) measure_sinuosity of straight line = 1.0, higher for wavy lines, (3) measure_radius_of_curvature on circular arc returns the arc radius, (4) Integration test: generate known sinusoid, verify all three metrics are self-consistent (wavelength matches 2π×mean_radius for gentle curves).",
+            "parentId": "undefined"
+          }
+        ],
+        "complexity": 4,
+        "recommendedSubtasks": 3,
+        "expansionPrompt": "Break down into: (1) Curvature computation functions (compute_local_curvature using np.gradient), (2) Arc generation functions (compute_arc_angle, generate_circular_arc), (3) Measurement functions (measure_wavelength, measure_sinuosity, measure_radius_of_curvature). Each subtask should include unit tests. The utils.py already provides distance_to_mask() which can be leveraged.",
+        "updatedAt": "2025-12-04T22:05:48.274Z"
+      },
+      {
+        "id": "2",
+        "title": "Rewrite Meander Centerline with Arc-Based Bends",
+        "description": "Replace the current sinusoidal meander_centerline function with physics-based arc-segment generation that enforces wavelength=10-14×W and R_c=2-3×W constraints from Leopold & Wolman research.",
+        "details": "Replace the existing `meander_centerline` function in `geologic_generators.py`:\n\n```python\ndef meander_centerline_physics(\n    height: int,\n    width: int,\n    channel_width: float,\n    rng: np.random.Generator,\n    *,\n    wavelength_k: tuple[float, float] = (10.0, 14.0),\n    curvature_m: tuple[float, float] = (2.0, 3.0),\n) -> tuple[Array, dict[str, float]]:\n    \"\"\"Generate meander centerline with physics constraints (anchor-fluvial-meander-centerline-physics).\n    \n    Implements G1: λ = k × W, k ∈ [10, 14]\n    Implements G2: R_c = m × W, m ∈ [2, 3]\n    Implements G5: Bends are circular arcs, not sinusoids\n    \n    Returns:\n        centerline: y-coordinates for each x position\n        metrics: dict with measured wavelength_ratio, curvature_ratio, sinuosity\n    \"\"\"\n    # Sample wavelength and curvature multipliers\n    k = rng.uniform(*wavelength_k)\n    m = rng.uniform(*curvature_m)\n    wavelength = k * channel_width\n    base_radius = m * channel_width\n    \n    # Calculate number of bends that fit in width\n    half_wavelength = wavelength / 2.0\n    n_bends = max(2, int(width / half_wavelength))\n    \n    # Generate centerline using circular arcs\n    centerline_points = []\n    current_x = 0.0\n    current_y = height / 2.0\n    current_direction = 0.0  # radians, 0 = downstream (+x)\n    \n    for i in range(n_bends):\n        # Add variation to radius (±15%)\n        R = base_radius * rng.uniform(0.85, 1.15)\n        \n        # Compute arc angle from geometry\n        # For half-wavelength segment: arc_angle ≈ 2*arcsin(half_wavelength / (2*R))\n        arc_angle = compute_arc_angle(wavelength, R)\n        arc_angle = np.clip(arc_angle, np.pi/6, np.pi*0.8)  # 30° to 144°\n        \n        # Alternate left/right bends\n        sign = 1 if i % 2 == 0 else -1\n        \n        # Generate arc points\n        arc_points = generate_circular_arc(\n            (current_x, current_y),\n            R,\n            arc_angle,\n            sign,\n            current_direction,\n            num_points=max(10, int(half_wavelength))\n        )\n        \n        # Keep only points within bounds and advancing in x\n        for pt in arc_points:\n            if pt[0] > current_x and 0 < pt[0] < width:\n                centerline_points.append(pt)\n                current_x = pt[0]\n                current_y = pt[1]\n        \n        # Update direction for next bend\n        if len(arc_points) > 1:\n            last_seg = arc_points[-1] - arc_points[-2]\n            current_direction = np.arctan2(last_seg[1], last_seg[0])\n        \n        if current_x >= width - 1:\n            break\n    \n    # Convert to regular x-spacing via interpolation\n    if len(centerline_points) < 2:\n        # Fallback to straight line if generation failed\n        return np.full(width, height / 2.0, dtype=np.float32), {'error': True}\n    \n    points_arr = np.array(centerline_points)\n    xs = np.arange(width, dtype=np.float32)\n    centerline = np.interp(xs, points_arr[:, 0], points_arr[:, 1])\n    centerline = np.clip(centerline, height * 0.15, height * 0.85)\n    \n    # Measure and return validation metrics\n    measured_wavelength = measure_wavelength(centerline)\n    measured_sinuosity = measure_sinuosity(centerline, width)\n    mean_rc, _ = measure_radius_of_curvature(centerline)\n    \n    metrics = {\n        'wavelength_ratio': measured_wavelength / channel_width,\n        'curvature_ratio': mean_rc / channel_width,\n        'sinuosity': measured_sinuosity,\n        'target_wavelength_ratio': k,\n        'target_curvature_ratio': m,\n    }\n    \n    return centerline.astype(np.float32), metrics\n```\n\nUpdate `generate_meandering` to call `meander_centerline_physics` instead of `meander_centerline`, passing the new channel_width parameter derived from `channel_width_min` and `channel_width_max` mean.",
+        "testStrategy": "Integration tests:\n1. Generate 100 centerlines with seed sweep, verify 100% have wavelength_ratio in [9, 15] (allowing ±1 tolerance)\n2. Verify 100% have curvature_ratio in [1.5, 4.0] (allowing ±0.5 tolerance)\n3. Verify 100% have sinuosity in [1.3, 3.5]\n4. Visual regression test: overlay new vs old centerlines to verify circular arc vs sinusoidal character\n5. Performance test: generation time should not exceed 2× current implementation",
+        "priority": "high",
+        "dependencies": [
+          "1"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Implement circular arc bend generation algorithm with direction tracking",
+            "description": "Create helper functions for computing arc geometry (arc angle from wavelength/radius) and generating circular arc point sequences that alternate left/right bends while tracking cumulative direction.",
+            "dependencies": [],
+            "details": "Implement two core functions in `geologic_generators.py`:\n\n1. `compute_arc_angle(wavelength: float, radius: float) -> float` - Calculate the arc subtending angle using geometry. For a half-wavelength segment traversing distance λ/2, the arc angle θ ≈ 2 × arcsin(λ / (4 × R)). Clamp result to [π/6, 0.8π] (30°-144°) to avoid degenerate or self-intersecting bends.\n\n2. `generate_circular_arc(start_point: tuple[float, float], radius: float, arc_angle: float, bend_sign: int, initial_direction: float, num_points: int) -> np.ndarray` - Generate `num_points` along a circular arc. The center is offset perpendicular to the initial direction by `radius × bend_sign`. Use parametric circle equations: x(t) = cx + R×cos(θ_start + t×arc_angle), y(t) = cy + R×sin(θ_start + t×arc_angle). Return array of shape (num_points, 2).\n\nInclude docstrings referencing `anchor-fluvial-meander-arc-geometry` and the G5 principle (bends are circular arcs, not sinusoids). The functions must handle edge cases: radius < wavelength/4 (would require > 180° arc), very small arc angles, and direction continuity between successive bends.",
+            "status": "pending",
+            "testStrategy": "Unit tests in `tests/test_meander_physics.py`: (1) verify `compute_arc_angle` returns values in [π/6, 0.8π] for realistic λ/R ratios; (2) verify arc points lie exactly on a circle of given radius (distance from center = R ± ε); (3) verify arc endpoints match expected geometry for known inputs; (4) verify direction at arc end matches expected tangent angle.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 2,
+            "title": "Implement wavelength and curvature constraint sampling with physics enforcement",
+            "description": "Create the parameter sampling logic that enforces Leopold & Wolman constraints: wavelength_k ∈ [10, 14] and curvature_m ∈ [2, 3], with per-bend variation ±15% around base radius.",
+            "dependencies": [
+              1
+            ],
+            "details": "Within the `meander_centerline_physics` function in `geologic_generators.py`:\n\n1. Sample base multipliers from uniform distributions: `k = rng.uniform(*wavelength_k)` for λ = k × W, and `m = rng.uniform(*curvature_m)` for R_c = m × W. Store as target values for validation.\n\n2. Calculate `n_bends = max(2, int(image_width / half_wavelength))` to determine how many bends fit in the domain.\n\n3. For each bend, apply radius variation: `R = base_radius × rng.uniform(0.85, 1.15)` to create natural asymmetry while staying within the m ∈ [2, 3] envelope.\n\n4. Implement bound checking: if sampled k or m would produce geometrically impossible configurations (e.g., wavelength > image width, radius < channel_width), clamp or resample to valid ranges.\n\n5. Track actual sampled values for each bend to enable post-hoc validation in the metrics dict.\n\nReference `anchor-fluvial-meander-wavelength-constraint` (G1) and `anchor-fluvial-meander-curvature-constraint` (G2) in docstrings.",
+            "status": "pending",
+            "testStrategy": "Property-based tests with 100 seeds: (1) verify all sampled k values fall in [10, 14]; (2) verify all sampled m values fall in [2, 3]; (3) verify per-bend R values stay within ±15% of base; (4) verify n_bends calculation is consistent with domain width and wavelength; (5) verify no NaN/Inf values in outputs across edge-case channel widths (very narrow, very wide).",
+            "parentId": "undefined"
+          },
+          {
+            "id": 3,
+            "title": "Implement centerline interpolation to regular x-spacing with boundary handling",
+            "description": "Convert the irregular arc-generated point sequence to a regular 1-pixel x-spacing array suitable for downstream rasterization, with robust boundary clipping and fallback logic.",
+            "dependencies": [
+              1,
+              2
+            ],
+            "details": "Complete the `meander_centerline_physics` function's post-processing:\n\n1. Collect all arc points into a single array, filtering to keep only points with x > previous_x (monotonically advancing downstream) and within image bounds [0, width) × [0, height).\n\n2. Use `np.interp(xs, points_arr[:, 0], points_arr[:, 1])` to resample to regular x-spacing where `xs = np.arange(width, dtype=np.float32)`.\n\n3. Apply boundary margin clipping: `centerline = np.clip(centerline, height × 0.15, height × 0.85)` to ensure channel never touches image edges.\n\n4. Implement fallback: if arc generation produces < 2 valid points (can happen with extreme parameters), return a straight centerline at y = height/2 with `{'error': True}` in metrics.\n\n5. Handle direction continuity: after each arc, compute the tangent direction from the last two points using `arctan2(Δy, Δx)` and pass to next arc generation.\n\nEnsure output dtype is `np.float32` and shape is `(width,)` matching existing `meander_centerline` contract.",
+            "status": "pending",
+            "testStrategy": "Tests: (1) verify output shape is exactly (width,) for various image widths; (2) verify all centerline values are in [height×0.15, height×0.85]; (3) verify centerline is monotonically defined (no NaN gaps); (4) verify fallback triggers correctly when given impossible parameters (channel_width > image_width); (5) verify interpolated centerline preserves approximate arc curvature (second derivative analysis).",
+            "parentId": "undefined"
+          },
+          {
+            "id": 4,
+            "title": "Implement validation metrics and integration with generate_meandering",
+            "description": "Add measurement functions for wavelength, sinuosity, and radius of curvature, return structured metrics dict, and wire the new function into the meandering generator pipeline.",
+            "dependencies": [
+              3
+            ],
+            "details": "1. Implement measurement helpers in `geologic_generators.py`:\n   - `measure_wavelength(centerline: Array) -> float`: Find zero-crossings of (centerline - mean) and compute average distance between alternating crossings.\n   - `measure_sinuosity(centerline: Array, domain_width: int) -> float`: Compute path_length / domain_width where path_length = sum of segment lengths along centerline.\n   - `measure_radius_of_curvature(centerline: Array) -> tuple[float, float]`: Estimate curvature κ = |y''| / (1 + y'²)^1.5 at each point, return (mean_R, std_R) where R = 1/κ.\n\n2. Return metrics dict from `meander_centerline_physics`: `{'wavelength_ratio': measured_λ/W, 'curvature_ratio': mean_Rc/W, 'sinuosity': S, 'target_wavelength_ratio': k, 'target_curvature_ratio': m}`.\n\n3. Update `generate_meandering` to call `meander_centerline_physics` instead of `meander_centerline`, computing `channel_width = (channel_width_min + channel_width_max) / 2` as the reference width.\n\n4. Store metrics in masks dict under `_metadata_meander_physics` for downstream QA.\n\n5. Add integration test suite running 100 seeds and verifying: 100% have wavelength_ratio ∈ [9, 15], curvature_ratio ∈ [1.5, 4.0], sinuosity ∈ [1.3, 3.5].\n\nUpdate GEOLOGIC_RULES.md with new anchor `anchor-fluvial-meander-centerline-physics` and notebook anchors.",
+            "status": "pending",
+            "testStrategy": "Integration tests with 100 seeds: (1) all wavelength_ratio in [9, 15] (±1 tolerance on [10, 14]); (2) all curvature_ratio in [1.5, 4.0] (±0.5 tolerance on [2, 3]); (3) all sinuosity in [1.3, 3.5]; (4) visual regression: overlay old vs new centerlines for seeds 1-10, verify new shows arc-like bends not sinusoidal waves; (5) verify generate_meandering output unchanged except for centerline geometry.",
+            "parentId": "undefined"
+          }
+        ],
+        "complexity": 7,
+        "recommendedSubtasks": 4,
+        "expansionPrompt": "Break down into: (1) Arc-based bend generation algorithm (implementing the PRD pseudocode), (2) Wavelength/curvature constraint enforcement with sampling from specified ranges, (3) Regular x-spacing interpolation and boundary handling, (4) Metrics computation and return value structure. Include integration tests comparing measured vs target wavelength_ratio and curvature_ratio across 100 seeds.",
+        "updatedAt": "2025-12-04T22:14:34.625Z"
+      },
+      {
+        "id": "3",
+        "title": "Implement Point Bar Generation",
+        "description": "Create the add_point_bars function that generates point bar deposits exclusively on the inner bank of meander bends—the defining visual feature of meandering rivers that is currently completely missing.",
+        "details": "Add new function to `geologic_generators.py`:\n\n```python\ndef add_point_bars(\n    centerline: Array,\n    channel_mask: Array,\n    channel_width: float,\n    rng: np.random.Generator,\n    *,\n    extent_range: tuple[float, float] = (1.5, 2.0),\n    curvature_threshold: float = 0.001,\n) -> Array:\n    \"\"\"Create point bar deposits on inner bank of meander bends (anchor-fluvial-point-bars).\n    \n    Implements P1: Point bars form ONLY on inner bank of bends\n    Implements P2: Point bar extent = 1.5-2× channel width from inner bank\n    \n    Physics: Helicoidal flow in bends causes:\n    - Outer bank erosion (cutbank)\n    - Inner bank deposition (point bar)\n    \"\"\"\n    height, width = channel_mask.shape\n    point_bar_mask = np.zeros((height, width), dtype=np.float32)\n    \n    # Compute local curvature\n    curvature = compute_local_curvature(centerline)\n    \n    # For each column, determine if we're in a bend\n    for x in range(width):\n        if abs(curvature[x]) < curvature_threshold:\n            continue  # Straight section, no point bar\n        \n        # Determine inner bank side:\n        # Positive curvature = curving upward (toward +y) = inner bank is below centerline\n        # Negative curvature = curving downward = inner bank is above centerline\n        inner_side = -np.sign(curvature[x])  # -1 means inner is below, +1 means inner is above\n        \n        # Point bar extent scales with curvature magnitude\n        curvature_factor = min(abs(curvature[x]) * channel_width * 10, 1.5)\n        base_extent = rng.uniform(*extent_range) * channel_width\n        bar_extent = base_extent * (0.7 + 0.3 * curvature_factor)\n        \n        y_center = centerline[x]\n        half_channel = channel_width / 2.0\n        \n        for y in range(height):\n            # Distance from centerline, signed by inner_side direction\n            offset = (y - y_center) * inner_side\n            \n            # Point bar starts at inner channel edge and extends outward\n            if half_channel < offset < half_channel + bar_extent:\n                # Distance into point bar (0 at channel edge, 1 at outer edge)\n                normalized_dist = (offset - half_channel) / bar_extent\n                # Intensity decreases with distance (fining outward)\n                intensity = (1.0 - normalized_dist ** 0.6) * 0.9\n                point_bar_mask[y, x] = max(point_bar_mask[y, x], intensity)\n    \n    # Smooth to remove pixelation\n    point_bar_mask = ndimage.gaussian_filter(point_bar_mask, sigma=1.5)\n    \n    # Ensure no overlap with channel\n    point_bar_mask = point_bar_mask * (channel_mask < 0.3)\n    \n    return np.clip(point_bar_mask, 0.0, 1.0).astype(np.float32)\n```\n\nUpdate `generate_meandering` to call this function after channel creation:\n```python\n# After channel_mask creation\npoint_bar_mask = add_point_bars(centerline, channel_mask, mean_channel_width, rng)\nmasks['pointbar'] = point_bar_mask\n```\n\nAlso update the PALETTES in utils.py to include pointbar color (already present: `{\"facies\": \"pointbar\", \"color\": \"#d98943\"}`).",
+        "testStrategy": "Visual and quantitative tests:\n1. For 50 generated images, verify point_bar_mask.sum() > 0 (point bars exist)\n2. Verify point bars occur ONLY where curvature != 0 (no bars in straight sections)\n3. Create overlay visualization showing curvature sign vs point bar placement—bars must be on opposite side\n4. Measure point bar extent: should be 1-3× channel width from channel edge\n5. Verify no overlap: (point_bar_mask * channel_mask).max() < 0.1",
+        "priority": "high",
+        "dependencies": [
+          "1",
+          "2"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Implement Inner Bank Detection Using Curvature Sign",
+            "description": "Create logic to determine which side of the channel is the inner bank at each x-position based on the sign of local curvature. This is the core physics mapping: positive curvature means curving toward +y, so inner bank is on -y side (below centerline), and vice versa.",
+            "dependencies": [],
+            "details": "Implement the inner bank detection within add_point_bars function in geologic_generators.py:\n\n1. Use compute_local_curvature(centerline) from Task 1 to get signed curvature array\n2. For each x-position where |curvature[x]| > curvature_threshold:\n   - inner_side = -np.sign(curvature[x])\n   - This yields: curvature > 0 (bending up) → inner_side = -1 (inner bank below)\n   - curvature < 0 (bending down) → inner_side = +1 (inner bank above)\n3. Skip straight sections where |curvature| < threshold (no point bar forms in straights)\n4. Store curvature-scaled factor for use in extent calculation: curvature_factor = min(abs(curvature[x]) * channel_width * 10, 1.5)\n\nThis subtask establishes the sign convention and curvature-based side selection that all downstream point bar geometry depends on.",
+            "status": "done",
+            "testStrategy": "Unit tests:\n1. Create synthetic centerline with known curvature (e.g., y = sin(x)) and verify inner_side flips correctly at inflection points\n2. Verify straight line returns curvature ≈ 0 everywhere (no point bars generated)\n3. Test that inner_side = -1 when curvature > 0, inner_side = +1 when curvature < 0\n4. Visual test: overlay curvature sign (red/blue for ±) on generated image to verify detection matches visible bend direction",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-04T22:20:31.157Z"
+          },
+          {
+            "id": 2,
+            "title": "Generate Point Bar Mask with Physics-Based Extent Scaling",
+            "description": "Create the point bar mask generation logic that places deposits on the inner bank with proper extent (1.5-2× channel width) and intensity falloff profile (fining outward from channel edge).",
+            "dependencies": [
+              1
+            ],
+            "details": "Complete the add_point_bars function in geologic_generators.py with mask generation:\n\n1. For each x-position with sufficient curvature:\n   - Calculate bar_extent = rng.uniform(*extent_range) * channel_width * (0.7 + 0.3 * curvature_factor)\n   - This gives bars between 1.05-2.0× channel width, with sharper bends getting larger bars\n\n2. For each (y, x) pixel:\n   - offset = (y - y_center) * inner_side  # Positive when on inner bank side\n   - Point bar exists where: half_channel < offset < half_channel + bar_extent\n   - Intensity = (1.0 - normalized_dist^0.6) * 0.9  # Fining-outward profile\n\n3. Post-processing:\n   - Apply Gaussian smoothing (sigma=1.5) to remove pixelation\n   - Multiply by (channel_mask < 0.3) to prevent overlap with channel\n   - Clip to [0, 1] range\n\n4. Add 'pointbar' key to masks dict with orange color (#d98943) already defined in PALETTES",
+            "status": "done",
+            "testStrategy": "Tests:\n1. Verify point_bar_mask.sum() > 0 for generated meandering images (point bars exist)\n2. Verify point bars occur ONLY where |curvature| > threshold (no bars in straight sections)\n3. Measure point bar extent perpendicular to channel at bend apex - should be 1.5-2× channel_width\n4. Verify intensity profile: intensity decreases with distance from channel edge\n5. Verify zero overlap: (point_bar_mask * channel_mask).max() < 0.1",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-04T22:20:35.792Z"
+          },
+          {
+            "id": 3,
+            "title": "Integrate Point Bars into generate_meandering Pipeline",
+            "description": "Wire the add_point_bars function into the generate_meandering orchestration function and verify PALETTES integration is correct. Update grayscale composition weights to include point bar contribution.",
+            "dependencies": [
+              2
+            ],
+            "details": "Modify generate_meandering in geologic_generators.py:\n\n1. After channel_mask creation (line ~120), add:\n   ```python\n   mean_channel_width = (w_min + w_max) / 2.0\n   point_bar_mask = add_point_bars(centerline, channel_mask, mean_channel_width, rng)\n   ```\n\n2. Add to masks dict (after line ~136):\n   ```python\n   masks['pointbar'] = point_bar_mask\n   ```\n\n3. Update base_gray composition (line ~139) to include point bars:\n   ```python\n   base_gray = (\n       channel_mask * 0.65\n       + point_bar_mask * 0.45  # Add point bar contribution\n       + levee_mask * 0.2\n       + scroll_mask * 0.1\n       + oxbow_mask * 0.15\n       + floodplain_mask * 0.35\n   )\n   ```\n\n4. Verify PALETTES in utils.py line 42 already has pointbar entry: {\"facies\": \"pointbar\", \"color\": \"#d98943\"}\n\n5. Update floodplain_mask calculation to exclude point bars:\n   ```python\n   floodplain_mask = np.clip(1.0 - np.clip(channel_mask + point_bar_mask + oxbow_mask, 0.0, 1.0), 0.0, 1.0)\n   ```",
+            "status": "done",
+            "testStrategy": "Integration tests:\n1. Generate 50 meandering images and verify 'pointbar' key exists in all returned masks dicts\n2. Visual inspection: point bars should appear as orange crescents on inner bend banks\n3. Verify color composite correctly renders point bars in #d98943 orange\n4. Verify floodplain doesn't overlap with point bars\n5. Run existing smoke tests to ensure no regressions in meandering generation\n6. Create side-by-side comparison showing curvature sign vs point bar placement to confirm bars are on correct (inner) side",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-04T22:20:40.455Z"
+          }
+        ],
+        "complexity": 6,
+        "recommendedSubtasks": 3,
+        "expansionPrompt": "Break down into: (1) Inner bank detection using curvature sign (compute_local_curvature determines which side is 'inner'), (2) Point bar mask generation with extent scaling (1.5-2× channel width from inner bank), (3) Integration with generate_meandering and PALETTES update verification. Include tests verifying point bars appear only where curvature ≠ 0 and on correct side.",
+        "updatedAt": "2025-12-04T22:20:40.455Z"
+      },
+      {
+        "id": "4",
+        "title": "Rewrite Scroll Bars for Point Bar Regions",
+        "description": "Replace the current add_scroll_bars function that applies concentric cosine bands everywhere with physics-based scroll bar generation confined to point bar regions, following the arcuate pattern of lateral accretion.",
+        "details": "Replace `add_scroll_bars` in `geologic_generators.py`:\n\n```python\ndef add_scroll_bars_physics(\n    centerline: Array,\n    point_bar_mask: Array,\n    channel_width: float,\n    rng: np.random.Generator,\n    *,\n    spacing_range: tuple[float, float] = (0.05, 0.15),\n) -> Array:\n    \"\"\"Create scroll bar pattern within point bars (anchor-fluvial-scroll-bars-physics).\n    \n    Implements P3: Scroll bars are arcuate ridges marking successive point bar growth.\n    - Concentric arcs following bend shape\n    - Spacing reflects episodic lateral accretion\n    - NOT concentric circles around entire channel\n    \"\"\"\n    height, width = point_bar_mask.shape\n    scroll_mask = np.zeros((height, width), dtype=np.float32)\n    \n    # Only process where point bars exist\n    if point_bar_mask.max() < 0.1:\n        return scroll_mask\n    \n    # Compute curvature for direction\n    curvature = compute_local_curvature(centerline)\n    \n    # Scroll bar spacing (fraction of channel width)\n    scroll_spacing = rng.uniform(*spacing_range) * channel_width\n    scroll_spacing = max(3.0, scroll_spacing)  # At least 3 pixels\n    \n    # Compute distance from channel centerline\n    yy = np.arange(height, dtype=np.float32)[:, None]\n    xx = np.arange(width, dtype=np.float32)[None, :]\n    center = centerline[None, :]\n    \n    # Distance from centerline (positive = above, negative = below)\n    dist_from_center = yy - center\n    \n    # For each point, the scroll pattern follows the curvature direction\n    # Create arcuate bands by using distance modulated by local curvature\n    for x in range(width):\n        if point_bar_mask[:, x].max() < 0.1:\n            continue\n        \n        # Inner side direction\n        inner_side = -np.sign(curvature[x]) if abs(curvature[x]) > 1e-6 else 0\n        if inner_side == 0:\n            continue\n        \n        # Distance from channel edge in inner direction\n        half_channel = channel_width / 2.0\n        dist_from_edge = np.abs(dist_from_center[:, x]) - half_channel\n        dist_from_edge = np.clip(dist_from_edge, 0, None)\n        \n        # Scroll bar ridges: cosine pattern based on distance\n        phase = rng.uniform(0, 2 * np.pi)  # Random phase per column for variation\n        scroll_phase = (dist_from_edge / scroll_spacing) * 2 * np.pi + phase\n        scroll_intensity = 0.5 * (np.cos(scroll_phase) + 1.0)\n        \n        # Apply only within point bar\n        scroll_mask[:, x] = np.maximum(\n            scroll_mask[:, x],\n            scroll_intensity * point_bar_mask[:, x] * 0.8\n        )\n    \n    # Add some along-channel variation (ridges aren't perfectly continuous)\n    variation = rng.uniform(0.7, 1.0, size=(1, width))\n    scroll_mask *= variation\n    \n    # Light smoothing\n    scroll_mask = ndimage.gaussian_filter(scroll_mask, sigma=0.8)\n    \n    return np.clip(scroll_mask, 0.0, 1.0).astype(np.float32)\n```\n\nUpdate `generate_meandering` to use this function:\n```python\n# After point_bar_mask creation\nscroll_mask = add_scroll_bars_physics(centerline, point_bar_mask, mean_channel_width, rng)\n# Remove old: scroll_mask = add_scroll_bars(channel_mask, float(params.get('scroll_lambda_px', 28.0)))\n```",
+        "testStrategy": "Tests:\n1. Verify scroll_mask is zero where point_bar_mask is zero (scroll bars confined to point bars)\n2. Verify scroll_mask has periodic structure: FFT should show peak at ~1/scroll_spacing frequency\n3. Visual comparison: old scroll bars (concentric everywhere) vs new (arcuate in point bars only)\n4. Count scroll bar ridges per point bar: should be 3-10 depending on point bar width\n5. Verify no scroll bars on outer bank (cutbank side)",
+        "priority": "high",
+        "dependencies": [
+          "3"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Replace add_scroll_bars with physics-based function confined to point bar regions",
+            "description": "Replace the current add_scroll_bars function (lines 307-315) with add_scroll_bars_physics that only generates scroll bar patterns within point_bar_mask regions, using local curvature to determine the inner bend direction.",
+            "dependencies": [],
+            "details": "Implementation steps:\n1. Create `compute_local_curvature(centerline: Array) -> Array` helper that computes second derivative of centerline to get curvature at each x position (use np.gradient twice or finite differences with smoothing)\n2. Replace `add_scroll_bars` with `add_scroll_bars_physics(centerline, point_bar_mask, channel_width, rng, spacing_range)` that:\n   - Returns zeros early if point_bar_mask.max() < 0.1\n   - Computes curvature to determine which side is the inner bend\n   - Computes distance from centerline for each pixel\n   - Only applies scroll pattern where point_bar_mask > 0\n3. Update `generate_meandering` (line 122) to call the new function with centerline, point_bar_mask, and mean_channel_width instead of old signature\n4. Add anchor comment `anchor-fluvial-scroll-bars-physics` referencing P3 principle\n\nKey constraint: This subtask depends on Task 3 providing point_bar_mask in the masks dict, but the function signature and logic can be implemented first.",
+            "status": "done",
+            "testStrategy": "Unit test: pass a synthetic point_bar_mask with zeros in some regions, verify scroll_mask is exactly zero where point_bar_mask is zero. Test curvature computation against known parabola centerline where curvature is analytically known.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:08:25.286Z"
+          },
+          {
+            "id": 2,
+            "title": "Implement arcuate ridge pattern following curvature with periodic spacing validation",
+            "description": "Within the new add_scroll_bars_physics function, implement the arcuate ridge pattern that follows the curvature direction with proper spacing (5-15% of channel width), and add FFT-based tests to verify periodic structure.",
+            "dependencies": [
+              1
+            ],
+            "details": "Implementation steps:\n1. For each column x where point_bar_mask has values:\n   - Determine inner_side from sign of curvature (negative curvature = inner bend above, positive = below)\n   - Compute distance from channel edge in the inner direction\n   - Apply cosine wave: `scroll_intensity = 0.5 * (cos(dist_from_edge / scroll_spacing * 2π + phase) + 1.0)`\n   - Add random phase per column for natural variation\n2. Apply along-channel amplitude variation (0.7-1.0) to break up perfect continuity\n3. Light Gaussian smoothing (sigma=0.8) for visual quality\n4. Create visual comparison test: generate old vs new scroll bars side-by-side\n5. Create FFT test: compute 1D FFT of cross-sections within point bars, verify peak at ~1/scroll_spacing frequency\n\nSpacing constraint: spacing_range=(0.05, 0.15) means scroll bars every 5-15% of channel_width, with minimum 3px floor.",
+            "status": "done",
+            "testStrategy": "FFT validation: extract radial profiles from point bar regions, compute 1D FFT, verify dominant frequency matches expected 1/scroll_spacing (±20% tolerance). Visual regression: generate 10 seeds, overlay new scroll bars on point bar mask to confirm arcuate pattern follows bend curvature.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:08:29.666Z"
+          }
+        ],
+        "complexity": 5,
+        "recommendedSubtasks": 2,
+        "expansionPrompt": "Break down into: (1) Replace add_scroll_bars (lines 307-315) to confine scroll pattern to point_bar_mask regions only, (2) Implement arcuate ridge pattern following curvature direction with specified spacing. Include visual and FFT-based tests to verify periodic structure within point bars only.",
+        "updatedAt": "2025-12-05T19:08:29.666Z"
+      },
+      {
+        "id": "5",
+        "title": "Rewrite Oxbow Generation with Cutoff Criterion",
+        "description": "Replace random circle placement with physics-based oxbow generation that occurs only at neck cutoff locations where neck_distance < channel_width, preserving meander loop shapes.",
+        "details": "Replace `add_oxbow` in `geologic_generators.py`:\n\n```python\ndef add_oxbow_physics(\n    centerline: Array,\n    channel_mask: Array,\n    channel_width: float,\n    rng: np.random.Generator,\n    *,\n    cutoff_multiplier: float = 1.0,\n    min_loop_length: int = 50,\n) -> tuple[Array, list[tuple[int, int, int, int]]]:\n    \"\"\"Create oxbow lakes at neck cutoff locations (anchor-fluvial-oxbow-physics).\n    \n    Implements O1: Cutoff occurs when neck_distance < channel_width\n    Implements O2: Oxbow shape matches abandoned meander loop\n    Implements O3: Oxbow location determined by geometry meeting cutoff criterion\n    \n    Returns:\n        oxbow_mask: Combined mask of all oxbow lakes\n        cutoff_locations: List of (x1, x2, neck_distance, loop_amplitude) for each cutoff\n    \"\"\"\n    height, width = channel_mask.shape\n    oxbow_mask = np.zeros((height, width), dtype=np.float32)\n    cutoff_locations = []\n    cutoff_threshold = channel_width * cutoff_multiplier\n    \n    # Scan for potential neck cutoffs\n    # Look for points where centerline returns close to a previous y-value\n    x1 = 0\n    while x1 < width - min_loop_length:\n        y1 = centerline[x1]\n        \n        # Look ahead for neck cutoff opportunity\n        found_cutoff = False\n        for x2 in range(x1 + min_loop_length, min(x1 + int(20 * channel_width), width)):\n            y2 = centerline[x2]\n            neck_distance = abs(y1 - y2)\n            \n            # Check cutoff criterion: neck narrower than channel width\n            if neck_distance < cutoff_threshold:\n                # Found a potential cutoff!\n                # Measure loop amplitude (max deviation between x1 and x2)\n                loop_segment = centerline[x1:x2]\n                loop_amplitude = np.max(np.abs(loop_segment - y1))\n                \n                # Only create oxbow if loop is significant\n                if loop_amplitude > channel_width:\n                    # Create oxbow from abandoned meander loop shape\n                    oxbow = _create_oxbow_from_loop(\n                        centerline[x1:x2],\n                        x1, x2, y1, y2,\n                        channel_width,\n                        height, width,\n                        rng\n                    )\n                    oxbow_mask = np.maximum(oxbow_mask, oxbow)\n                    cutoff_locations.append((x1, x2, neck_distance, loop_amplitude))\n                    \n                    # Skip past this cutoff\n                    x1 = x2\n                    found_cutoff = True\n                    break\n        \n        if not found_cutoff:\n            x1 += int(channel_width)  # Step forward\n    \n    # Apply clay plug infilling effect (oxbows are partially filled)\n    if oxbow_mask.max() > 0:\n        # Distance-based fading from edges\n        dist = utils.distance_to_mask(oxbow_mask > 0.5)\n        infill = np.exp(-dist / (channel_width * 0.3))\n        oxbow_mask = oxbow_mask * 0.7 + infill * 0.3 * (oxbow_mask > 0.1)\n        oxbow_mask = np.clip(oxbow_mask, 0.0, 1.0)\n    \n    return oxbow_mask.astype(np.float32), cutoff_locations\n\n\ndef _create_oxbow_from_loop(\n    loop_centerline: Array,\n    x1: int, x2: int,\n    y1: float, y2: float,\n    channel_width: float,\n    height: int, width: int,\n    rng: np.random.Generator,\n) -> Array:\n    \"\"\"Create an oxbow mask from an abandoned meander loop segment.\"\"\"\n    oxbow = np.zeros((height, width), dtype=np.float32)\n    \n    # Oxbow is narrower than active channel (silting up)\n    oxbow_width = channel_width * rng.uniform(0.3, 0.5)\n    half_width = oxbow_width / 2.0\n    \n    # Trace the abandoned loop shape\n    for i, y_center in enumerate(loop_centerline):\n        x = x1 + i\n        if x >= width:\n            break\n        y_min = int(max(0, y_center - half_width))\n        y_max = int(min(height, y_center + half_width + 1))\n        oxbow[y_min:y_max, x] = 1.0\n    \n    # Smooth the oxbow edges\n    oxbow = ndimage.gaussian_filter(oxbow, sigma=1.0)\n    \n    return oxbow\n```\n\nUpdate `generate_meandering`:\n```python\noxbow_mask, cutoff_locations = add_oxbow_physics(centerline, channel_mask, mean_channel_width, rng)\n# Store cutoff metadata for validation\nmasks['_oxbow_cutoffs'] = cutoff_locations  # metadata, not rendered\n```",
+        "testStrategy": "Tests:\n1. Verify all oxbows occur only where neck_distance < channel_width (check cutoff_locations)\n2. Verify oxbow shapes follow the centerline loop (overlay centerline segment on oxbow mask)\n3. Visual test: no circular/elliptical oxbows—all should be meander-loop-shaped\n4. Generate 100 images: count oxbows per image, should correlate with sinuosity\n5. Verify no oxbows in low-sinuosity (S < 1.3) generations",
+        "priority": "high",
+        "dependencies": [
+          "2"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Implement Neck Cutoff Detection Algorithm",
+            "description": "Create the core algorithm that scans the meandering centerline to identify potential neck cutoff locations where the centerline returns within channel_width distance of a previous position.",
+            "dependencies": [],
+            "details": "Implement a scanning algorithm in `geologic_generators.py` that iterates along the centerline from x1=0, looking ahead for positions x2 where |y1 - y2| < cutoff_threshold (channel_width * cutoff_multiplier). The algorithm must: (1) Maintain minimum loop length constraint (min_loop_length=50 pixels default) to avoid detecting false cutoffs on small wiggles, (2) Limit lookahead to 20× channel_width to bound computational complexity, (3) Measure loop amplitude as max deviation between x1 and x2 to filter insignificant loops, (4) Only flag cutoffs where loop_amplitude > channel_width. Return a list of cutoff_locations tuples: (x1, x2, neck_distance, loop_amplitude). This is the foundation for physics principle O1: cutoff occurs when neck_distance < channel_width.",
+            "status": "done",
+            "testStrategy": "Unit tests: (1) Create synthetic centerline with known cutoff geometry, verify detection at correct x1/x2 positions, (2) Verify no cutoffs detected on straight or low-amplitude centerlines, (3) Verify min_loop_length constraint is enforced—no cutoffs detected within 50px spans, (4) Verify cutoff_multiplier parameter correctly scales threshold.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:14:14.432Z"
+          },
+          {
+            "id": 2,
+            "title": "Create Oxbow Shape from Abandoned Meander Loop Segment",
+            "description": "Implement the _create_oxbow_from_loop helper function that generates an oxbow mask by tracing the abandoned meander loop segment shape rather than using circles or ellipses.",
+            "dependencies": [
+              1
+            ],
+            "details": "Create `_create_oxbow_from_loop(loop_centerline, x1, x2, y1, y2, channel_width, height, width, rng)` in `geologic_generators.py` that: (1) Traces the abandoned loop segment (centerline[x1:x2]) to create the oxbow shape, (2) Uses reduced width (30-50% of channel_width) to simulate silting-up effect, (3) Applies gaussian smoothing (sigma=1.0) to create natural edges, (4) Returns a float32 mask. This implements physics principle O2: oxbow shape matches the abandoned meander loop geometry. The key insight is that oxbows are NOT circular—they preserve the sinuous shape of the cut-off meander.",
+            "status": "done",
+            "testStrategy": "Tests: (1) Overlay the original centerline segment [x1:x2] on the oxbow mask and verify >80% overlap, (2) Verify oxbow width is 30-50% of channel_width, (3) Visual regression test: compare loop-shaped oxbow vs old circular oxbow—shapes should be distinctly different (elongated vs round), (4) Verify mask values are in [0, 1] range and smoothly graduated at edges.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:14:19.600Z"
+          },
+          {
+            "id": 3,
+            "title": "Implement Clay Plug Infilling Effect",
+            "description": "Add the clay plug infilling post-processing that creates realistic partially-filled oxbow lakes with distance-based intensity gradients simulating sediment accumulation.",
+            "dependencies": [
+              2
+            ],
+            "details": "After generating raw oxbow masks, apply clay plug infilling effect: (1) Compute distance transform from oxbow edges using utils.distance_to_mask, (2) Apply exponential decay infill = exp(-dist / (channel_width * 0.3)) to simulate clay accumulation from edges inward, (3) Blend original mask (70%) with infill (30%) for partially-filled appearance, (4) Clip final values to [0, 1]. This creates the characteristic 'filled-in' look of abandoned oxbow lakes where fine sediment (clay) gradually accumulates. The 0.3 factor and 70/30 blend weights should be tunable for future refinement.",
+            "status": "done",
+            "testStrategy": "Tests: (1) Verify intensity gradient: pixels near oxbow edges should have higher values than center (contrary to raw mask), (2) Verify infill only occurs where oxbow_mask > 0.1, (3) Visual test: compare raw vs infilled oxbow—infilled should show 'ghostly' partial-fill appearance, (4) Verify output values remain in [0, 1] after blending.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:14:24.145Z"
+          },
+          {
+            "id": 4,
+            "title": "Integrate Physics-Based Oxbow into Generate Meandering Pipeline",
+            "description": "Replace the old add_oxbow call in generate_meandering with the new add_oxbow_physics function and wire up metadata return for validation and debugging.",
+            "dependencies": [
+              1,
+              2,
+              3
+            ],
+            "details": "In `geologic_generators.py`: (1) Rename old add_oxbow to _add_oxbow_legacy (for reference during transition), (2) Add new `add_oxbow_physics` function combining subtasks 1-3, (3) Update generate_meandering (line ~123-128) to call add_oxbow_physics with centerline, channel_mask, mean_channel_width, and rng, (4) Store cutoff_locations in masks dict as '_oxbow_cutoffs' metadata key (prefixed with underscore to indicate non-rendered), (5) Update the masks dict properly so downstream compose functions work unchanged. Preserve backwards compatibility by keeping oxbow_probability parameter in _MEANDER_DEFAULTS but mark as deprecated/ignored. Add anchor comment 'anchor-fluvial-oxbow-physics' to new function.",
+            "status": "done",
+            "testStrategy": "Integration tests: (1) Generate 100 images with seed sweep, verify ALL oxbows occur only where cutoff_locations shows valid cutoff (neck_distance < channel_width), (2) Verify masks['_oxbow_cutoffs'] contains non-empty list for seeds that produce oxbows, (3) Verify oxbow shapes are non-circular by computing aspect ratio (should be > 2:1 for most oxbows), (4) Run existing smoke_test.py and validate_geo_anchors.py scripts pass, (5) Visual comparison: new oxbows should follow meander curves instead of appearing as isolated circles.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:14:29.419Z"
+          }
+        ],
+        "complexity": 7,
+        "recommendedSubtasks": 4,
+        "expansionPrompt": "Break down into: (1) Neck cutoff detection algorithm (scanning for locations where centerline returns within channel_width distance), (2) Oxbow shape creation from abandoned meander loop segment, (3) Clay plug infilling effect implementation, (4) Integration and metadata return (cutoff_locations list). Include tests verifying oxbows only occur at valid cutoff locations and have elongated (non-circular) shapes.",
+        "updatedAt": "2025-12-05T19:14:29.419Z"
+      },
+      {
+        "id": "6",
+        "title": "Implement Exponential Levee Decay Profile",
+        "description": "Replace the current Gaussian blur levee generation with physics-based exponential decay profile h(x) = h0 × exp(-x/L_d) with proper scaling relative to channel width.",
+        "details": "Replace `add_levees` in `geologic_generators.py`:\n\n```python\ndef add_levees_exponential(\n    channel_mask: Array,\n    channel_width: float,\n    rng: np.random.Generator,\n    *,\n    h0: float = 1.0,\n    decay_length_range: tuple[float, float] = (5.0, 15.0),\n    extent_range: tuple[float, float] = (3.0, 5.0),\n) -> Array:\n    \"\"\"Create levees with exponential decay profile (anchor-fluvial-levees-exponential).\n    \n    Implements L1: h_levee(x) = h0 × exp(-x / L_d)\n    Implements L2: Levees extend to ~3-5× channel width from bank\n    \n    Args:\n        channel_mask: Binary mask of channel\n        channel_width: Mean channel width in pixels\n        rng: Random number generator\n        h0: Maximum levee height at channel edge (normalized)\n        decay_length_range: L_d multiplier range (× channel_width)\n        extent_range: Max extent multiplier range (× channel_width)\n    \"\"\"\n    # Sample decay length and extent\n    decay_multiplier = rng.uniform(*decay_length_range)\n    decay_length = decay_multiplier * channel_width\n    \n    extent_multiplier = rng.uniform(*extent_range)\n    max_extent = extent_multiplier * channel_width\n    \n    # Compute distance from channel\n    dist = utils.distance_to_mask(channel_mask >= 0.5)\n    \n    # Exponential decay: h(x) = h0 * exp(-x / L_d)\n    levee = h0 * np.exp(-dist / decay_length)\n    \n    # Levee is adjacent to channel, not in channel\n    levee = levee * (channel_mask < 0.3)\n    \n    # Levees extend only to max_extent\n    levee = levee * (dist < max_extent)\n    \n    # Add subtle variation along the channel\n    height, width = channel_mask.shape\n    variation = rng.uniform(0.85, 1.0, size=(1, width))\n    variation = ndimage.gaussian_filter1d(variation, sigma=channel_width/4)\n    levee = levee * variation\n    \n    return np.clip(levee, 0.0, 1.0).astype(np.float32)\n```\n\nAlso update `add_levees_narrow` for anastomosing to use consistent exponential decay:\n```python\ndef add_levees_narrow_exponential(\n    branch_channel: Array,\n    channel_width: float,\n    height_scale: float,\n    rng: np.random.Generator,\n) -> Array:\n    \"\"\"Thin levees for anastomosing channels with exponential decay.\n    \n    Note: Anastomosing has same L1 formula but typically narrower extent.\n    \"\"\"\n    decay_length = rng.uniform(3.0, 8.0) * channel_width  # Narrower for anasto\n    max_extent = rng.uniform(2.0, 4.0) * channel_width\n    \n    dist = utils.distance_to_mask(branch_channel >= 0.5)\n    levee = height_scale * np.exp(-dist / decay_length)\n    levee = levee * (branch_channel < 0.3)\n    levee = levee * (dist < max_extent)\n    \n    return np.clip(levee, 0.0, 1.0).astype(np.float32)\n```\n\nUpdate `generate_meandering` and `generate_anastomosing` to use new functions.",
+        "testStrategy": "Tests:\n1. Profile test: extract cross-section perpendicular to channel, fit exponential—R² should be > 0.9\n2. Verify decay length is in [5, 15] × channel_width for meandering\n3. Verify extent is in [3, 5] × channel_width (levee drops to <5% beyond this)\n4. Compare old vs new: old has Gaussian bell shape, new has exponential tail\n5. Verify levee mask doesn't overlap channel mask",
+        "priority": "medium",
+        "dependencies": [
+          "1"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Replace add_levees with exponential decay formula for meandering channels",
+            "description": "Replace the current `add_levees` function (lines 297-304) that uses Gaussian blur with a physics-based exponential decay profile h(x) = h0 × exp(-x/L_d). The new implementation should use `distance_to_mask` to compute distance from channel, apply exponential decay with decay length scaled to channel width, and limit extent to 3-5× channel width.",
+            "dependencies": [],
+            "details": "Create `add_levees_exponential` function with parameters: channel_mask, channel_width, rng, h0 (default 1.0), decay_length_range (default (5.0, 15.0) as multiplier of channel_width), extent_range (default (3.0, 5.0) as multiplier of channel_width). Implementation: (1) Sample decay_multiplier and extent_multiplier from ranges using rng, (2) Compute distance field via utils.distance_to_mask(channel_mask >= 0.5), (3) Apply exponential: levee = h0 * np.exp(-dist / decay_length), (4) Mask to exclude channel interior: levee *= (channel_mask < 0.3), (5) Limit extent: levee *= (dist < max_extent), (6) Add subtle along-channel variation with gaussian-filtered noise. Update `generate_meandering` to call new function with channel_width parameter (can use mean of width_min and width_max). Add test verifying exponential profile fit (R² > 0.9 via scipy.stats.linregress on log-transformed values) and decay length within specified range.",
+            "status": "done",
+            "testStrategy": "Tests: (1) Extract cross-section perpendicular to channel center, fit exponential via log-linear regression, verify R² > 0.9. (2) Verify computed decay_length is within [5, 15] × channel_width range. (3) Verify levee values drop below 5% beyond max_extent (3-5× channel_width). (4) Visual comparison: old Gaussian has bell-shaped profile, new should have sharp peak at channel edge with exponential tail.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:19:21.911Z"
+          },
+          {
+            "id": 2,
+            "title": "Update add_levees_narrow for anastomosing with consistent exponential decay parameters",
+            "description": "Refactor `add_levees_narrow` (lines 551-560) to use consistent parameterization with the new exponential decay approach. Add rng parameter for stochastic sampling of decay length and extent, use narrower default ranges appropriate for anastomosing channels, and ensure API consistency with the new `add_levees_exponential` function.",
+            "dependencies": [
+              1
+            ],
+            "details": "Rename to `add_levees_narrow_exponential` with updated signature: branch_channel, channel_width, height_scale, rng, decay_length_range=(3.0, 8.0), extent_range=(2.0, 4.0). Implementation follows same pattern as subtask 1 but with narrower ranges appropriate for anastomosing levees which are typically more confined. Key changes: (1) Replace fixed width_px parameter with channel_width and stochastic sampling, (2) Remove hardcoded threshold 0.2 subtraction, use proper extent limiting instead, (3) Sample decay_length from decay_length_range × channel_width, (4) Sample max_extent from extent_range × channel_width. Update `generate_anastomosing` to pass channel_width (mean branch width ~11px from branch_info) and rng. Ensure backward compatibility by keeping height_scale parameter for intensity control.",
+            "status": "done",
+            "testStrategy": "Tests: (1) Verify exponential decay profile for anastomosing levees (same R² > 0.9 criterion). (2) Verify narrower extent compared to meandering (extent should be 2-4× vs 3-5× channel_width). (3) Verify decay_length in [3, 8] × channel_width range. (4) Integration test: generate anastomosing image, verify levee mask covers expected area adjacent to branch channels without overlap.",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:19:26.185Z"
+          }
+        ],
+        "complexity": 4,
+        "recommendedSubtasks": 2,
+        "expansionPrompt": "Break down into: (1) Replace add_levees (lines 297-304) with exponential decay formula h(x) = h0 × exp(-x/L_d) using distance_to_mask, (2) Update add_levees_narrow for anastomosing with consistent exponential decay. Include tests verifying exponential profile fit (R² > 0.9) and decay length in specified range.",
+        "updatedAt": "2025-12-05T19:19:26.185Z"
+      },
+      {
+        "id": "7",
+        "title": "Implement Curvature-Driven Width Variation",
+        "description": "Replace the arbitrary width interpolation in meander_variable_channel with physics-based width variation where channels are wider in bends (±15-30% variation) as dictated by lower flow velocity in bends.",
+        "details": "Replace `meander_variable_channel` in `geologic_generators.py`:\n\n```python\ndef meander_variable_channel_curvature(\n    centerline: Array,\n    shape: tuple[int, int],\n    base_width: float,\n    rng: np.random.Generator,\n    *,\n    variation_range: tuple[float, float] = (0.15, 0.30),\n) -> Array:\n    \"\"\"Variable width driven by curvature (anchor-fluvial-variable-width-curvature).\n    \n    Implements C1: Channel is WIDER in bends, NARROWER in straights.\n    Physics: Lower velocity in bends allows more deposition, widening channel.\n    Width variation: ±15-30% of mean width.\n    \"\"\"\n    height, width = shape\n    \n    # Compute curvature\n    curvature = compute_local_curvature(centerline)\n    \n    # Normalize curvature to [0, 1] range\n    max_curv = np.abs(curvature).max() + 1e-9\n    curvature_normalized = np.abs(curvature) / max_curv\n    \n    # Sample variation scale\n    variation_scale = rng.uniform(*variation_range)\n    \n    # Width increases with curvature magnitude\n    # In bends (high curvature): width = base + variation\n    # In straights (low curvature): width = base - small_amount\n    width_variation = variation_scale * base_width * curvature_normalized\n    \n    # Slight reduction in straight sections for contrast\n    straight_reduction = variation_scale * base_width * 0.3 * (1 - curvature_normalized)\n    \n    width_profile = base_width + width_variation - straight_reduction\n    width_profile = np.clip(width_profile, base_width * 0.7, base_width * 1.5)\n    \n    # Smooth the width profile to avoid abrupt changes\n    width_profile = ndimage.gaussian_filter1d(width_profile, sigma=max(3, base_width/4))\n    \n    # Create mask with variable widths\n    rows = np.arange(height, dtype=np.float32)[:, None]\n    center = centerline[None, :]\n    half_width = (width_profile / 2.0).astype(np.float32)[None, :]\n    \n    # Smooth transition at edges\n    dist_from_center = np.abs(rows - center)\n    mask = np.clip(1.0 - (dist_from_center - half_width * 0.8) / (half_width * 0.4), 0.0, 1.0)\n    \n    return mask.astype(np.float32)\n```\n\nUpdate `generate_meandering` to compute mean channel width and pass curvature info:\n```python\nmean_channel_width = (w_min + w_max) / 2.0\nchannel_mask = meander_variable_channel_curvature(\n    centerline,\n    (height, width),\n    mean_channel_width,\n    rng,\n)\n```",
+        "testStrategy": "Tests:\n1. Measure width at bend apexes vs inflection points: bend width should be 15-30% larger\n2. Verify width_profile standard deviation is in expected range: std(width)/mean(width) ∈ [0.1, 0.3]\n3. Verify correlation between |curvature| and local width is positive (r > 0.5)\n4. Visual test: channel should visibly widen at bends\n5. Verify width stays within [0.7×base, 1.5×base] bounds",
+        "priority": "medium",
+        "dependencies": [
+          "1",
+          "2"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Compute curvature-based width profile with ±15-30% variation bounds",
+            "description": "Create the width variation logic that maps local curvature magnitude to channel width, where higher curvature (bends) produces wider channels and lower curvature (straights) produces narrower channels within the ±15-30% variation range.",
+            "dependencies": [],
+            "details": "Implement the curvature-to-width mapping within meander_variable_channel_curvature:\n\n1. Call compute_local_curvature(centerline) from utils or Task 1's helper module to get signed curvature array\n2. Normalize curvature to [0, 1] using max_curv = np.abs(curvature).max() + epsilon\n3. Sample variation_scale from variation_range (0.15, 0.30) using rng.uniform\n4. Compute width_variation = variation_scale * base_width * curvature_normalized (wider in bends)\n5. Apply straight_reduction = variation_scale * base_width * 0.3 * (1 - curvature_normalized) for contrast\n6. Combine: width_profile = base_width + width_variation - straight_reduction\n7. Clip to safe bounds: np.clip(width_profile, base_width * 0.7, base_width * 1.5)\n8. Smooth with gaussian_filter1d(sigma=max(3, base_width/4)) to avoid abrupt transitions\n\nThe physics anchor is anchor-fluvial-variable-width-curvature implementing C1: 'Channel is WIDER in bends, NARROWER in straights'.",
+            "status": "done",
+            "testStrategy": "Tests:\n1. Generate synthetic centerlines with known curvature (sine wave, constant arc) and verify width_profile standard deviation is in expected range: std(width)/mean(width) ∈ [0.1, 0.3]\n2. Verify correlation coefficient between |curvature| and width_profile is positive (r > 0.5) using scipy.stats.pearsonr\n3. At bend apexes (max curvature), verify width is 15-30% larger than at inflection points (zero curvature)\n4. Test edge cases: straight line (zero curvature everywhere) should produce uniform width near base_width",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:24:39.451Z"
+          },
+          {
+            "id": 2,
+            "title": "Replace meander_variable_channel mask generation with curvature-driven profile",
+            "description": "Replace the existing meander_variable_channel function (lines 264-294) with the new meander_variable_channel_curvature implementation that uses the curvature-based width profile to generate the channel mask with smooth edge transitions.",
+            "dependencies": [
+              1
+            ],
+            "details": "Replace lines 264-294 in geologic_generators.py:\n\n1. Define new function signature:\n   def meander_variable_channel_curvature(centerline, shape, base_width, rng, *, variation_range=(0.15, 0.30)) -> Array\n\n2. Implement mask generation using the width profile from subtask 1:\n   - Create row indices: rows = np.arange(height, dtype=np.float32)[:, None]\n   - Broadcast centerline: center = centerline[None, :]\n   - Broadcast half-width: half_width = (width_profile / 2.0).astype(np.float32)[None, :]\n   - Compute distance: dist_from_center = np.abs(rows - center)\n   - Apply smooth transition: mask = np.clip(1.0 - (dist_from_center - half_width * 0.8) / (half_width * 0.4), 0.0, 1.0)\n\n3. Update generate_meandering to call new function:\n   - Compute mean_channel_width = (w_min + w_max) / 2.0\n   - Call: channel_mask = meander_variable_channel_curvature(centerline, (height, width), mean_channel_width, rng)\n\n4. Keep old function as meander_variable_channel_legacy if needed for comparison, or remove entirely\n\n5. Update docstring with anchor-fluvial-variable-width-curvature reference",
+            "status": "done",
+            "testStrategy": "Tests:\n1. Visual test: Generate 10 images with seed 1-10, visually verify channels appear wider in bends\n2. Width measurement test: Sample cross-sections at bend apex vs inflection points, measure actual pixel width—bend width should be 15-30% larger\n3. Regression test: Generate images with old vs new function, verify new produces more realistic curvature-width correlation\n4. Integration test: Run full generate_meandering pipeline, verify all downstream functions (add_levees, add_point_bars) work correctly with new mask\n5. Correlation test: For 50 generated images, compute Pearson r between |curvature| and local mask width at each column—expect r > 0.5 on average",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:24:43.846Z"
+          }
+        ],
+        "complexity": 5,
+        "recommendedSubtasks": 2,
+        "expansionPrompt": "Break down into: (1) Compute curvature-based width profile (wider in bends, narrower in straights) with specified ±15-30% variation, (2) Replace meander_variable_channel (lines 264-294) mask generation using the new width profile. Include correlation tests between |curvature| and local width.",
+        "updatedAt": "2025-12-05T19:24:43.846Z"
+      },
+      {
+        "id": "8",
+        "title": "Rewrite Braided Network with Confluence-Bifurcation Dynamics",
+        "description": "Replace parallel sinusoidal threads with physics-based branching/merging network where channels split and merge around bars with proper bifurcation spacing of 4-5× channel width.",
+        "details": "Replace `braided_threads` and update braided generation in `geologic_generators.py`:\n\n```python\n@dataclass\nclass BraidedChannel:\n    \"\"\"Track state of a single channel in braided network.\"\"\"\n    y: float  # Current y position\n    width: float  # Channel width\n    flow: float  # Relative flow (0-1)\n    active: bool = True\n\n\ndef braided_network(\n    height: int,\n    width: int,\n    initial_channel_width: float,\n    rng: np.random.Generator,\n    *,\n    bifurcation_spacing_range: tuple[float, float] = (4.0, 5.0),\n    bar_aspect_ratio: float = 5.0,\n    bifurcation_probability: float = 0.6,\n    confluence_distance: float = 2.0,\n) -> tuple[Array, Array, list[dict]]:\n    \"\"\"Generate braided network with bifurcation-confluence dynamics.\n    \n    Implements B2: Confluence-bifurcation spacing = k × W, k ∈ [4, 5]\n    Implements B3: Channels SPLIT and MERGE, not run parallel\n    Implements B4: Bar aspect ratio L/W ≈ 5:1\n    Implements B5: Bars form at BIFURCATION POINTS\n    \n    Returns:\n        channel_mask: Combined channel network mask\n        bar_mask: Mid-channel and braid bar mask\n        network_metadata: List of bifurcation/confluence events\n    \"\"\"\n    channel_mask = np.zeros((height, width), dtype=np.float32)\n    bar_mask = np.zeros((height, width), dtype=np.float32)\n    network_metadata = []\n    \n    # Bifurcation spacing\n    spacing_multiplier = rng.uniform(*bifurcation_spacing_range)\n    bifurcation_spacing = spacing_multiplier * initial_channel_width\n    \n    # Start with single channel\n    channels = [BraidedChannel(\n        y=height / 2.0,\n        width=initial_channel_width,\n        flow=1.0\n    )]\n    \n    distance_since_event = 0.0\n    x = 0\n    \n    while x < width:\n        distance_since_event += 1.0\n        new_channels = []\n        \n        # Check for bifurcations\n        if distance_since_event >= bifurcation_spacing:\n            for ch in channels:\n                if not ch.active:\n                    continue\n                    \n                if rng.random() < bifurcation_probability and ch.width > 8:\n                    # BIFURCATION: channel splits around a bar\n                    bar_length = rng.uniform(4, 6) * ch.width\n                    bar_width = bar_length / bar_aspect_ratio\n                    \n                    # Create bar at bifurcation point\n                    bar = _create_braided_bar(x, ch.y, bar_length, bar_width, height, width)\n                    bar_mask = np.maximum(bar_mask, bar)\n                    \n                    # Split into two channels around bar\n                    offset = bar_width * 0.6 + ch.width * 0.3\n                    flow_split = rng.uniform(0.35, 0.65)\n                    \n                    ch1 = BraidedChannel(\n                        y=ch.y - offset,\n                        width=ch.width * 0.6,\n                        flow=ch.flow * flow_split\n                    )\n                    ch2 = BraidedChannel(\n                        y=ch.y + offset,\n                        width=ch.width * 0.55,\n                        flow=ch.flow * (1 - flow_split)\n                    )\n                    new_channels.extend([ch1, ch2])\n                    ch.active = False\n                    \n                    network_metadata.append({\n                        'event': 'bifurcation',\n                        'x': x,\n                        'y': ch.y,\n                        'bar_length': bar_length\n                    })\n                    distance_since_event = 0\n        \n        # Check for confluences (merge nearby channels)\n        active_channels = [ch for ch in channels if ch.active] + new_channels\n        merged = set()\n        for i, ch1 in enumerate(active_channels):\n            for j, ch2 in enumerate(active_channels[i+1:], i+1):\n                if j in merged:\n                    continue\n                if abs(ch1.y - ch2.y) < confluence_distance * initial_channel_width:\n                    # CONFLUENCE: merge channels\n                    merged_y = (ch1.y * ch1.flow + ch2.y * ch2.flow) / (ch1.flow + ch2.flow + 1e-6)\n                    ch1.y = merged_y\n                    ch1.width = max(ch1.width, ch2.width) * 1.1\n                    ch1.flow = ch1.flow + ch2.flow\n                    ch2.active = False\n                    merged.add(j)\n                    network_metadata.append({'event': 'confluence', 'x': x, 'y': merged_y})\n        \n        # Update channel positions with slight wandering\n        final_channels = []\n        for ch in active_channels:\n            if ch.active:\n                ch.y += rng.normal(0, 0.5)\n                ch.y = np.clip(ch.y, ch.width, height - ch.width)\n                final_channels.append(ch)\n                \n                # Draw channel segment\n                y_min = int(max(0, ch.y - ch.width/2))\n                y_max = int(min(height, ch.y + ch.width/2))\n                channel_mask[y_min:y_max, x] = 1.0\n        \n        channels = final_channels if final_channels else channels\n        x += 1\n    \n    # Smooth channel mask\n    channel_mask = ndimage.gaussian_filter(channel_mask, sigma=1.0)\n    \n    return channel_mask, bar_mask, network_metadata\n\n\ndef _create_braided_bar(\n    x: int, y: float,\n    length: float, bar_width: float,\n    height: int, width: int\n) -> Array:\n    \"\"\"Create elongated bar with 5:1 aspect ratio.\"\"\"\n    bar = np.zeros((height, width), dtype=np.float32)\n    \n    # Bar is elongated in flow direction (x)\n    half_length = length / 2.0\n    half_width = bar_width / 2.0\n    \n    x_start = int(max(0, x - half_length * 0.3))  # Bar extends more downstream\n    x_end = int(min(width, x + half_length * 0.7))\n    \n    for xi in range(x_start, x_end):\n        # Tapered ends\n        dist_from_center = abs(xi - x) / half_length\n        local_width = half_width * (1 - dist_from_center**2)\n        \n        y_min = int(max(0, y - local_width))\n        y_max = int(min(height, y + local_width))\n        bar[y_min:y_max, xi] = 1.0\n    \n    return ndimage.gaussian_filter(bar, sigma=1.0)\n```\n\nUpdate `generate_braided` to use `braided_network` instead of `braided_threads`.",
+        "testStrategy": "Tests:\n1. Verify bifurcation spacing: measure average distance between bifurcations, should be 4-5× channel_width\n2. Verify channels actually split and merge: network_metadata should contain both 'bifurcation' and 'confluence' events\n3. Measure bar aspect ratios: should be ~5:1 (±20%)\n4. Visual test: compare old (parallel sinusoids) vs new (branching network)\n5. Verify no isolated/parallel channels: all channels should connect to network",
+        "priority": "medium",
+        "dependencies": [
+          "1"
+        ],
+        "status": "done",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Implement BraidedChannel Dataclass and Network State Management",
+            "description": "Create the BraidedChannel dataclass for tracking individual channel state (y-position, width, flow, active status) and implement the network state management infrastructure for tracking multiple channels as they evolve across the image width.",
+            "dependencies": [],
+            "details": "Add a new dataclass `BraidedChannel` at module level in `geologic_generators.py` with fields: `y: float` (current y position), `width: float` (channel width in pixels), `flow: float` (relative flow 0-1 representing discharge proportion), `active: bool = True` (whether channel is still flowing). Implement helper methods or functions for: (1) initializing a single starting channel at image center with full flow, (2) cloning/splitting channels during bifurcation with flow partition, (3) deactivating channels during confluence. The state management must support the marching algorithm that steps through x-columns while maintaining the channel list. Consider edge cases: what happens when all channels become inactive, or when channels drift outside image bounds.",
+            "status": "done",
+            "testStrategy": "Unit tests: (1) verify BraidedChannel instantiation with default active=True, (2) test flow conservation during splits (parent.flow = child1.flow + child2.flow), (3) test channel y-position bounds checking with clipping",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:32:31.762Z"
+          },
+          {
+            "id": 2,
+            "title": "Implement Bifurcation Logic with Proper Spacing Constraints",
+            "description": "Implement the bifurcation decision logic that determines when and how channels split around bars, enforcing the physics-based spacing constraint of 4-5× channel width between bifurcation events.",
+            "dependencies": [
+              1
+            ],
+            "details": "Add bifurcation logic within `braided_network` that: (1) tracks `distance_since_event` counter incrementing with each x-step, (2) checks if `distance_since_event >= bifurcation_spacing` where `bifurcation_spacing = rng.uniform(4.0, 5.0) * initial_channel_width`, (3) applies probabilistic bifurcation with `bifurcation_probability` param (~0.6 default) for channels above minimum width threshold (8px), (4) splits parent channel into two child channels with offset positions around the bar location: `offset = bar_width * 0.6 + parent.width * 0.3`, (5) partitions flow stochastically: `flow_split = rng.uniform(0.35, 0.65)`, one child gets `parent.flow * flow_split`, other gets remainder, (6) reduces child widths (e.g., `parent.width * 0.6` and `0.55`), (7) deactivates parent channel, (8) resets distance counter. Log bifurcation events to metadata list with x, y, bar_length.",
+            "status": "done",
+            "testStrategy": "Tests: (1) generate network with seed sweep (n=50), measure average distance between bifurcations, verify mean is within 4-5× channel_width ±10%, (2) verify bifurcation only occurs when parent width > 8px, (3) verify flow conservation at each bifurcation (sum of child flows = parent flow)",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:32:36.428Z"
+          },
+          {
+            "id": 3,
+            "title": "Implement Confluence Logic for Merging Nearby Channels",
+            "description": "Implement the confluence detection and merging logic that combines nearby channel threads when they approach within a threshold distance, simulating natural channel recombination downstream of bars.",
+            "dependencies": [
+              1
+            ],
+            "details": "Add confluence detection in the x-stepping loop: (1) after processing bifurcations and collecting all active channels, (2) check pairwise distances between channel y-positions, (3) if `abs(ch1.y - ch2.y) < confluence_distance * initial_channel_width` (default confluence_distance=2.0), merge channels, (4) compute merged y-position weighted by flow: `merged_y = (ch1.y * ch1.flow + ch2.y * ch2.flow) / (ch1.flow + ch2.flow)`, (5) merged width = `max(ch1.width, ch2.width) * 1.1` (slight widening at confluence), (6) merged flow = sum of flows, (7) deactivate one channel, update the other with merged values, (8) track merged indices to avoid double-merging in same pass, (9) log confluence events to metadata. Handle edge case of multiple nearby channels by iterating through pairs and tracking which have been merged.",
+            "status": "done",
+            "testStrategy": "Tests: (1) verify network metadata contains both 'bifurcation' and 'confluence' event types, (2) verify confluence occurs when channels approach within threshold (mock two channels at converging y-positions), (3) verify flow conservation at confluence (merged flow = sum of input flows)",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:32:43.029Z"
+          },
+          {
+            "id": 4,
+            "title": "Implement Bar Generation with 5:1 Aspect Ratio at Bifurcation Points",
+            "description": "Create the `_create_braided_bar` helper function that generates elongated mid-channel bars with the geomorphologically correct 5:1 length-to-width aspect ratio, positioned at bifurcation points.",
+            "dependencies": [
+              2
+            ],
+            "details": "Implement `_create_braided_bar(x, y, length, bar_width, height, width) -> Array` that: (1) creates a zeros array of image dimensions, (2) computes bar_length from parent channel width: `bar_length = rng.uniform(4, 6) * channel_width` giving 4-6× aspect ratio range centered on 5:1, (3) computes bar_width = `bar_length / bar_aspect_ratio` where `bar_aspect_ratio=5.0`, (4) places bar extending more downstream: `x_start = x - half_length * 0.3`, `x_end = x + half_length * 0.7`, (5) for each x in bar range, computes tapered width: `local_width = half_width * (1 - dist_from_center²)` for pointed ends, (6) fills bar pixels at `[y - local_width : y + local_width, xi]`, (7) applies gaussian smoothing (sigma=1.0) for natural edges. The bar mask is combined with the main bar_mask using `np.maximum`. Validate that bar stays within image bounds.",
+            "status": "done",
+            "testStrategy": "Tests: (1) measure generated bar dimensions, verify aspect ratio L/W is within 4:1 to 6:1 (±20% of 5:1 target), (2) verify bars are positioned at bifurcation x-coordinates from metadata, (3) verify bar mask values are 0-1 after smoothing, (4) verify bar tapers to points at ends (width decreases toward extremities)",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:32:48.356Z"
+          },
+          {
+            "id": 5,
+            "title": "Integrate braided_network with generate_braided and Update Metadata Return",
+            "description": "Replace the current `braided_threads` call in `generate_braided` with the new `braided_network` function, update the mask composition, and ensure network metadata is properly returned for downstream QA/visualization.",
+            "dependencies": [
+              2,
+              3,
+              4
+            ],
+            "details": "Modify `generate_braided` (lines 156-190) to: (1) replace `braided_threads` call with `braided_network(height, width, mean_width, rng, ...)`, (2) update return value handling: `channel_mask, bar_mask, network_metadata = braided_network(...)`, (3) remove or deprecate `seed_bars` call since bars now come from `braided_network`, (4) keep `add_chutes` for now but may need centerlines extraction from network, (5) update masks dict to include bar from network, (6) add `_metadata_network_events` to masks containing bifurcation/confluence counts and positions, (7) ensure existing tests pass with new implementation, (8) update `_BRAIDED_DEFAULTS` to include new params: `bifurcation_spacing_range`, `bar_aspect_ratio`, `bifurcation_probability`, `confluence_distance`. Remove `thread_count` as it's replaced by dynamic branching. Consider backward compatibility for any external callers.",
+            "status": "done",
+            "testStrategy": "Integration tests: (1) run existing `test_braided.py` tests to verify no regression in output shape, mask keys, and determinism, (2) verify network_metadata is present in masks and contains event dicts, (3) generate 100 images with seed sweep and verify visual quality (channels split/merge, not parallel), (4) verify bifurcation spacing statistics across batch match 4-5× W constraint",
+            "parentId": "undefined",
+            "updatedAt": "2025-12-05T19:32:53.501Z"
+          }
+        ],
+        "complexity": 8,
+        "recommendedSubtasks": 5,
+        "expansionPrompt": "Break down into: (1) BraidedChannel dataclass and network state management, (2) Bifurcation logic (channel splitting around bars at specified spacing), (3) Confluence logic (merging nearby channels), (4) Bar generation with 5:1 aspect ratio at bifurcation points, (5) Integration with generate_braided and metadata return. Include tests verifying bifurcation spacing, channel splitting/merging events, and bar aspect ratios.",
+        "updatedAt": "2025-12-05T19:32:53.501Z"
+      },
+      {
+        "id": "9",
+        "title": "Enhance Anastomosing with Avulsion Dynamics",
+        "description": "Enhance the anastomosing generator so channels branch from parent channels at avulsion points rather than being independent parallel paths, implementing gradient-advantage avulsion path selection.",
+        "details": "Enhance `anasto_paths` and add avulsion logic in `geologic_generators.py`:\n\n```python\n@dataclass\nclass AnastoChannel:\n    \"\"\"Track anastomosing channel state.\"\"\"\n    centerline: Array  # y positions along x\n    width: float\n    parent_id: int | None\n    avulsion_x: int | None\n    gradient: float  # Channel gradient\n\n\ndef anasto_network_avulsion(\n    height: int,\n    width: int,\n    branch_count: int,\n    rng: np.random.Generator,\n    *,\n    gradient_threshold: float = 1.2,\n    sinuosity_range: tuple[float, float] = (1.0, 1.3),\n) -> tuple[Array, list[Array], list[dict]]:\n    \"\"\"Generate anastomosing network with avulsion dynamics.\n    \n    Implements A2: Low sinuosity S ∈ [1.0, 1.3]\n    Implements A3: Avulsion threshold S_e ≈ 1.0\n    Implements A5: Avulsion where S_fp/S_ch > γ (gradient advantage)\n    Implements A7: Channels avulse rather than migrate\n    \n    Returns:\n        combined_mask: Combined channel mask\n        centerlines: List of centerline arrays\n        branch_metadata: List of dicts with avulsion info\n    \"\"\"\n    channels: list[AnastoChannel] = []\n    branch_metadata: list[dict] = []\n    \n    # Create primary channel (no parent)\n    primary_centerline = _create_low_sinuosity_channel(\n        height, width, height/2, rng, sinuosity_range\n    )\n    primary_gradient = rng.uniform(0.8, 1.0)  # Normalized gradient\n    primary_width = rng.uniform(8.0, 14.0)\n    \n    channels.append(AnastoChannel(\n        centerline=primary_centerline,\n        width=primary_width,\n        parent_id=None,\n        avulsion_x=None,\n        gradient=primary_gradient\n    ))\n    branch_metadata.append({\n        'channel_id': 0,\n        'parent_id': None,\n        'avulsion_x': None,\n        'gradient': primary_gradient\n    })\n    \n    # Create branch channels via avulsion\n    for i in range(1, branch_count):\n        # Select parent channel for avulsion\n        parent_idx = rng.integers(0, len(channels))\n        parent = channels[parent_idx]\n        \n        # Find avulsion point based on gradient advantage\n        avulsion_x = _find_avulsion_point(\n            parent.centerline,\n            parent.gradient,\n            gradient_threshold,\n            rng,\n            width\n        )\n        \n        # New channel gradient has advantage over parent\n        new_gradient = parent.gradient * rng.uniform(gradient_threshold, gradient_threshold + 0.3)\n        \n        # Create new channel branching from avulsion point\n        branch_y_start = parent.centerline[avulsion_x]\n        # Diverge from parent\n        direction = rng.choice([-1, 1])\n        branch_y_start += direction * parent.width * rng.uniform(1.5, 3.0)\n        branch_y_start = np.clip(branch_y_start, height * 0.2, height * 0.8)\n        \n        branch_centerline = _create_low_sinuosity_channel(\n            height, width, branch_y_start, rng, sinuosity_range,\n            start_x=avulsion_x\n        )\n        # Connect to parent at avulsion point\n        branch_centerline[:avulsion_x] = np.nan  # Mark as not present\n        \n        branch_width = rng.uniform(6.0, 12.0)\n        \n        channels.append(AnastoChannel(\n            centerline=branch_centerline,\n            width=branch_width,\n            parent_id=parent_idx,\n            avulsion_x=avulsion_x,\n            gradient=new_gradient\n        ))\n        branch_metadata.append({\n            'channel_id': i,\n            'parent_id': parent_idx,\n            'avulsion_x': avulsion_x,\n            'gradient': new_gradient,\n            'gradient_advantage': new_gradient / parent.gradient\n        })\n    \n    # Render all channels to mask\n    combined_mask = np.zeros((height, width), dtype=np.float32)\n    centerlines = []\n    \n    for ch in channels:\n        mask = _centerline_mask_with_nan(\n            ch.centerline, height, width, ch.width\n        )\n        combined_mask = np.maximum(combined_mask, mask)\n        centerlines.append(ch.centerline)\n    \n    return combined_mask, centerlines, branch_metadata\n\n\ndef _create_low_sinuosity_channel(\n    height: int, width: int,\n    base_y: float,\n    rng: np.random.Generator,\n    sinuosity_range: tuple[float, float],\n    start_x: int = 0\n) -> Array:\n    \"\"\"Create low-sinuosity channel (S ∈ [1.0, 1.3]).\"\"\"\n    centerline = np.full(width, np.nan, dtype=np.float32)\n    \n    # Very gentle drift for low sinuosity\n    drift_scale = height * 0.005  # Much smaller than meandering\n    drift = rng.normal(0.0, drift_scale, size=width - start_x)\n    smooth_drift = ndimage.gaussian_filter1d(drift, sigma=max(1, width // 40))\n    \n    y = base_y\n    for i, d in enumerate(smooth_drift):\n        x = start_x + i\n        y = np.clip(y + d * 0.03, height * 0.15, height * 0.85)\n        centerline[x] = y\n    \n    return centerline\n\n\ndef _find_avulsion_point(\n    parent_centerline: Array,\n    parent_gradient: float,\n    threshold: float,\n    rng: np.random.Generator,\n    width: int\n) -> int:\n    \"\"\"Find suitable avulsion point where gradient advantage exists.\"\"\"\n    # Prefer points in first half of channel (upstream avulsions more common)\n    valid_range = range(int(width * 0.1), int(width * 0.6))\n    candidates = [x for x in valid_range if not np.isnan(parent_centerline[x])]\n    \n    if not candidates:\n        return int(width * 0.3)\n    \n    return int(rng.choice(candidates))\n\n\ndef _centerline_mask_with_nan(\n    centerline: Array, height: int, width: int, channel_width: float\n) -> Array:\n    \"\"\"Create mask, handling NaN values in centerline.\"\"\"\n    mask = np.zeros((height, width), dtype=np.float32)\n    half_w = channel_width / 2.0\n    \n    for x in range(width):\n        if np.isnan(centerline[x]):\n            continue\n        y = centerline[x]\n        y_min = int(max(0, y - half_w))\n        y_max = int(min(height, y + half_w + 1))\n        mask[y_min:y_max, x] = 1.0\n    \n    return mask\n```\n\nUpdate `generate_anastomosing` to use `anasto_network_avulsion` and validate wetland coverage:\n```python\nbranch_mask, centerlines, branch_metadata = anasto_network_avulsion(height, width, branch_count, rng)\n# Validate A8: 60-90% wetland coverage\nwetland_fraction = marsh_mask.mean()\nif not 0.6 <= wetland_fraction <= 0.9:\n    # Log warning but don't fail\n    masks['_qa_wetland_warning'] = True\n```",
+        "testStrategy": "Tests:\n1. Verify all non-primary channels have parent_id set (branch from parents)\n2. Verify gradient_advantage > 1.1 for all avulsion channels\n3. Measure sinuosity of each channel: should be in [1.0, 1.3]\n4. Validate wetland coverage is 60-90% of non-channel area\n5. Visual test: channels should visibly branch from parents, not be independent",
+        "priority": "medium",
+        "dependencies": [
+          "1"
+        ],
+        "status": "pending",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Create AnastoChannel Dataclass with Parent Tracking and Gradient",
+            "description": "Define the AnastoChannel dataclass that tracks channel state including centerline, width, parent-child relationships, avulsion point, and gradient for the anastomosing network hierarchy.",
+            "dependencies": [],
+            "details": "Add to `geologic_generators.py` a dataclass `AnastoChannel` with fields: centerline (NDArray[float32] of y-positions along x), width (float channel width in pixels), parent_id (int | None - None for primary channel), avulsion_x (int | None - x-coordinate where channel avulsed from parent), and gradient (float normalized channel gradient). Include type hints using `from dataclasses import dataclass` and ensure compatibility with existing Array type alias. This dataclass enables tracking the avulsion topology where each branch knows its parent channel and where it diverged. The gradient field supports the A5 constraint (gradient advantage selection) by storing relative channel gradients for avulsion point detection.",
+            "status": "pending",
+            "testStrategy": "Unit test that AnastoChannel can be instantiated with valid parameters and that default values (None for parent_id, avulsion_x) work correctly. Verify dataclass equality and that instances can be stored in a list for network tracking. Test serialization of branch_metadata dict generation from AnastoChannel instances.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 2,
+            "title": "Implement Primary Channel Creation with Low Sinuosity (S ∈ [1.0, 1.3])",
+            "description": "Create the _create_low_sinuosity_channel helper function that generates a single channel centerline with enforced sinuosity in the anastomosing range [1.0, 1.3] using constrained random walk and Gaussian smoothing.",
+            "dependencies": [
+              1
+            ],
+            "details": "Implement `_create_low_sinuosity_channel(height: int, width: int, base_y: float, rng: np.random.Generator, sinuosity_range: tuple[float, float], start_x: int = 0) -> Array` in `geologic_generators.py`. Algorithm: (1) Initialize centerline array with NaN for positions before start_x, (2) Generate very gentle drift using rng.normal with scale=height*0.005 (much smaller than meandering's 0.05), (3) Apply Gaussian smoothing (sigma=width//40) to enforce low sinuosity, (4) Accumulate drift at 3% rate to create gentle curves, (5) Clip y-values to stay within 15%-85% of height. The sinuosity_range parameter controls drift amplitude to achieve S ∈ [1.0, 1.3] per constraint A2. This function is used for both the primary channel (start_x=0) and branch channels (start_x=avulsion_x).",
+            "status": "pending",
+            "testStrategy": "Test with known parameters and verify sinuosity measurement (path_length / straight_distance) is within [1.0, 1.3] for 20+ random seeds. Verify centerline stays within height bounds. Test start_x parameter correctly handles partial channels for branches (NaN before start_x). Compare visually against current anasto_paths output to confirm lower sinuosity.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 3,
+            "title": "Implement Avulsion Point Detection Based on Gradient Advantage",
+            "description": "Create the _find_avulsion_point function that identifies suitable avulsion locations where gradient advantage (S_fp/S_ch > γ) exists, preferring upstream points per geologic observation.",
+            "dependencies": [
+              1,
+              2
+            ],
+            "details": "Implement `_find_avulsion_point(parent_centerline: Array, parent_gradient: float, threshold: float, rng: np.random.Generator, width: int) -> int` in `geologic_generators.py`. Algorithm: (1) Compute local gradients along parent centerline using np.gradient(), (2) Calculate gradient_scores as |gradients| / (mean + ε), (3) Apply threshold filter to identify points where gradient advantage > threshold (typically 1.2), (4) Weight selection toward upstream locations (first 60% of channel, range 10%-60% of width) since upstream avulsions are more common in anastomosing systems, (5) Filter out NaN positions in parent centerline, (6) Use rng.choice with probability weighting if gradient-advantage points exist, else fall back to middle of valid range. The function implements constraints A3 (superelevation criterion) and A5 (gradient advantage) from the PRD.",
+            "status": "pending",
+            "testStrategy": "Create synthetic parent centerlines with known high-gradient regions and verify avulsion point selection is biased toward those locations. Statistical test over 100 runs: avulsion_x distribution should correlate with gradient peaks. Test edge case where no gradient advantage exists (verify fallback works). Test that avulsion points are never selected at NaN positions.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 4,
+            "title": "Integrate Branch Channel Creation and Wetland Coverage Validation",
+            "description": "Implement the main anasto_network_avulsion function that orchestrates channel network creation with parent-child relationships, and update generate_anastomosing to use it with 60-90% wetland coverage validation.",
+            "dependencies": [
+              1,
+              2,
+              3
+            ],
+            "details": "Implement `anasto_network_avulsion(height, width, branch_count, rng, gradient_threshold=1.2, sinuosity_range=(1.0, 1.3)) -> tuple[Array, list[Array], list[dict]]` in `geologic_generators.py`. Algorithm: (1) Create primary channel using _create_low_sinuosity_channel with parent_id=None, (2) For each branch 1 to branch_count-1: select parent (70% primary, 30% random), find avulsion_x using _find_avulsion_point, create branch starting at parent's y-position at avulsion_x, diverge with random direction (+/-1) and scaled offset (1.5-3× parent width), (3) Use _centerline_mask_with_nan helper to render channels that start partway through the image, (4) Build branch_metadata list with channel_id, parent_id, avulsion_x, gradient, and gradient_advantage ratio. Update generate_anastomosing() to call anasto_network_avulsion and add wetland coverage validation: compute wetland_fraction from marsh_mask, log warning if not in [0.6, 0.9] range, store _qa_wetland_warning flag in masks dict. Add anchor reference `anchor-fluvial-anasto-avulsion` to docstrings.",
+            "status": "pending",
+            "testStrategy": "Integration tests: (1) Verify all non-primary channels have parent_id set, (2) Verify gradient_advantage > 1.0 for avulsion channels, (3) Measure sinuosity of each channel and confirm [1.0, 1.3] range, (4) Verify branch centerlines match parent before avulsion_x, (5) Validate wetland coverage is 60-90% of non-channel area, (6) Visual inspection that channels visibly branch from parents rather than running parallel. Generate 10 images and verify topology consistency.",
+            "parentId": "undefined"
+          }
+        ],
+        "complexity": 7,
+        "recommendedSubtasks": 4,
+        "expansionPrompt": "Break down into: (1) AnastoChannel dataclass with parent tracking and gradient, (2) Primary channel creation with low sinuosity (S ∈ [1.0, 1.3]), (3) Avulsion point detection based on gradient advantage, (4) Branch channel creation connecting to parent at avulsion point. Include tests verifying parent-child relationships, gradient advantage, sinuosity bounds, and wetland coverage."
+      },
+      {
+        "id": "10",
+        "title": "Implement Physics Validation Framework",
+        "description": "Create a validation module that measures and validates all physics constraints (wavelength, curvature, sinuosity, bifurcation spacing, etc.) and integrates with the existing stats.py infrastructure.",
+        "details": "Create new file `src/analog_image_generator/physics_validation.py`:\n\n```python\n\"\"\"Physics-based validation for fluvial generators.\"\"\"\n\nfrom dataclasses import dataclass, field\nfrom typing import Literal\n\nimport numpy as np\nfrom numpy.typing import NDArray\n\nArray = NDArray[np.float32]\n\n\n@dataclass\nclass ValidationResult:\n    \"\"\"Result of physics validation.\"\"\"\n    passed: bool\n    constraint_name: str\n    measured_value: float\n    expected_range: tuple[float, float]\n    tolerance: float = 0.0\n    details: str = \"\"\n\n\n@dataclass\nclass MeanderingValidation:\n    \"\"\"Validation results for meandering rivers.\"\"\"\n    wavelength_ratio: ValidationResult\n    curvature_ratio: ValidationResult\n    sinuosity: ValidationResult\n    point_bars_inner_only: ValidationResult\n    scroll_bars_in_point_bars: ValidationResult\n    oxbows_at_cutoffs: ValidationResult\n    levee_exponential: ValidationResult\n    width_bend_variation: ValidationResult\n    all_passed: bool = field(init=False)\n    \n    def __post_init__(self):\n        self.all_passed = all([\n            self.wavelength_ratio.passed,\n            self.curvature_ratio.passed,\n            self.sinuosity.passed,\n            self.point_bars_inner_only.passed,\n            self.scroll_bars_in_point_bars.passed,\n            self.oxbows_at_cutoffs.passed,\n            self.levee_exponential.passed,\n            self.width_bend_variation.passed,\n        ])\n\n\n@dataclass\nclass BraidedValidation:\n    \"\"\"Validation results for braided rivers.\"\"\"\n    channels_split_merge: ValidationResult\n    bifurcation_spacing: ValidationResult\n    bar_aspect_ratio: ValidationResult\n    bars_at_bifurcations: ValidationResult\n    all_passed: bool = field(init=False)\n    \n    def __post_init__(self):\n        self.all_passed = all([\n            self.channels_split_merge.passed,\n            self.bifurcation_spacing.passed,\n            self.bar_aspect_ratio.passed,\n            self.bars_at_bifurcations.passed,\n        ])\n\n\n@dataclass\nclass AnastomosingValidation:\n    \"\"\"Validation results for anastomosing rivers.\"\"\"\n    channels_branch_from_parents: ValidationResult\n    low_sinuosity: ValidationResult\n    wetland_coverage: ValidationResult\n    levee_exponential: ValidationResult\n    all_passed: bool = field(init=False)\n    \n    def __post_init__(self):\n        self.all_passed = all([\n            self.channels_branch_from_parents.passed,\n            self.low_sinuosity.passed,\n            self.wetland_coverage.passed,\n            self.levee_exponential.passed,\n        ])\n\n\ndef validate_meandering(\n    centerline: Array,\n    masks: dict[str, Array],\n    channel_width: float,\n    metrics: dict[str, float] | None = None,\n    cutoff_locations: list | None = None,\n) -> MeanderingValidation:\n    \"\"\"Validate meandering river against physics constraints.\"\"\"\n    from . import geologic_generators as gg\n    \n    # G1: Wavelength = 10-14× W\n    measured_wavelength = measure_wavelength(centerline)\n    wavelength_ratio = measured_wavelength / channel_width\n    wavelength_valid = ValidationResult(\n        passed=9.0 <= wavelength_ratio <= 15.0,  # ±1 tolerance\n        constraint_name=\"G1: Wavelength\",\n        measured_value=wavelength_ratio,\n        expected_range=(10.0, 14.0),\n        tolerance=1.0,\n        details=f\"λ/W = {wavelength_ratio:.2f}\"\n    )\n    \n    # G2: R_c = 2-3× W\n    mean_rc, _ = measure_radius_of_curvature(centerline)\n    curvature_ratio = mean_rc / channel_width\n    curvature_valid = ValidationResult(\n        passed=1.5 <= curvature_ratio <= 4.0,  # ±0.5 tolerance\n        constraint_name=\"G2: Radius of Curvature\",\n        measured_value=curvature_ratio,\n        expected_range=(2.0, 3.0),\n        tolerance=0.5\n    )\n    \n    # G4: Sinuosity = 1.5-3.0\n    sinuosity = measure_sinuosity(centerline, len(centerline))\n    sinuosity_valid = ValidationResult(\n        passed=1.3 <= sinuosity <= 3.5,\n        constraint_name=\"G4: Sinuosity\",\n        measured_value=sinuosity,\n        expected_range=(1.5, 3.0),\n        tolerance=0.2\n    )\n    \n    # P1: Point bars on inner bends only\n    point_bar_valid = _validate_point_bars_inner_only(\n        centerline, masks.get('pointbar'), masks.get('channel')\n    )\n    \n    # P3: Scroll bars in point bars only\n    scroll_valid = _validate_scroll_bars_in_point_bars(\n        masks.get('scroll_bar'), masks.get('pointbar')\n    )\n    \n    # O1-O3: Oxbows at cutoff locations\n    oxbow_valid = _validate_oxbows_at_cutoffs(\n        masks.get('oxbow'), cutoff_locations, channel_width\n    )\n    \n    # L1: Exponential levee decay\n    levee_valid = _validate_exponential_levee(\n        masks.get('levee'), masks.get('channel'), channel_width\n    )\n    \n    # C1: Width variation in bends\n    width_valid = _validate_width_bend_variation(\n        centerline, masks.get('channel'), channel_width\n    )\n    \n    return MeanderingValidation(\n        wavelength_ratio=wavelength_valid,\n        curvature_ratio=curvature_valid,\n        sinuosity=sinuosity_valid,\n        point_bars_inner_only=point_bar_valid,\n        scroll_bars_in_point_bars=scroll_valid,\n        oxbows_at_cutoffs=oxbow_valid,\n        levee_exponential=levee_valid,\n        width_bend_variation=width_valid,\n    )\n\n\ndef validate_braided(\n    masks: dict[str, Array],\n    channel_width: float,\n    network_metadata: list[dict] | None = None,\n) -> BraidedValidation:\n    \"\"\"Validate braided river against physics constraints.\"\"\"\n    # Implementation for braided validation...\n    pass\n\n\ndef validate_anastomosing(\n    masks: dict[str, Array],\n    centerlines: list[Array],\n    branch_metadata: list[dict] | None = None,\n) -> AnastomosingValidation:\n    \"\"\"Validate anastomosing river against physics constraints.\"\"\"\n    # Implementation for anastomosing validation...\n    pass\n\n\ndef _validate_point_bars_inner_only(\n    centerline: Array,\n    pointbar_mask: Array | None,\n    channel_mask: Array | None,\n) -> ValidationResult:\n    \"\"\"Check that point bars exist only on inner bends.\"\"\"\n    if pointbar_mask is None or channel_mask is None:\n        return ValidationResult(\n            passed=False,\n            constraint_name=\"P1: Point bars inner only\",\n            measured_value=0.0,\n            expected_range=(0.9, 1.0),\n            details=\"Missing pointbar or channel mask\"\n        )\n    \n    curvature = compute_local_curvature(centerline)\n    height, width = pointbar_mask.shape\n    \n    correct_side_count = 0\n    total_pointbar_count = 0\n    \n    for x in range(width):\n        if abs(curvature[x]) < 0.001:\n            continue\n        \n        inner_side = -np.sign(curvature[x])\n        y_center = centerline[x]\n        \n        for y in range(height):\n            if pointbar_mask[y, x] > 0.3:\n                total_pointbar_count += 1\n                offset = (y - y_center) * inner_side\n                if offset > 0:  # Correct side\n                    correct_side_count += 1\n    \n    fraction_correct = correct_side_count / (total_pointbar_count + 1e-6)\n    \n    return ValidationResult(\n        passed=fraction_correct >= 0.85,\n        constraint_name=\"P1: Point bars inner only\",\n        measured_value=fraction_correct,\n        expected_range=(0.9, 1.0),\n        tolerance=0.05\n    )\n\n# Additional helper validation functions...\n```\n\nIntegrate with `stats.py` by adding validation call in `compute_metrics`.",
+        "testStrategy": "Tests:\n1. Unit tests for each ValidationResult computation\n2. Integration test: generate 100 meandering images, validate all, expect >95% pass rate\n3. Integration test: generate 100 braided images, validate all, expect >95% pass rate\n4. Test that validation correctly fails on old (pre-physics) generator outputs\n5. Regression test: validation results should be deterministic for same seed",
+        "priority": "high",
+        "dependencies": [
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9"
+        ],
+        "status": "pending",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Implement Core Validation Infrastructure and Dataclasses",
+            "description": "Create the physics_validation.py module with ValidationResult dataclass and environment-specific validation dataclasses (MeanderingValidation, BraidedValidation, AnastomosingValidation) with auto-computed all_passed fields.",
+            "dependencies": [],
+            "details": "Create `src/analog_image_generator/physics_validation.py` with:\n\n1. Import statements and type aliases (Array = NDArray[np.float32])\n2. ValidationResult dataclass with fields: passed (bool), constraint_name (str), measured_value (float), expected_range (tuple[float, float]), tolerance (float = 0.0), details (str = \"\")\n3. MeanderingValidation dataclass containing 8 ValidationResult fields: wavelength_ratio, curvature_ratio, sinuosity, point_bars_inner_only, scroll_bars_in_point_bars, oxbows_at_cutoffs, levee_exponential, width_bend_variation; plus all_passed computed in __post_init__\n4. BraidedValidation dataclass with 4 ValidationResult fields: channels_split_merge, bifurcation_spacing, bar_aspect_ratio, bars_at_bifurcations\n5. AnastomosingValidation dataclass with 4 ValidationResult fields: channels_branch_from_parents, low_sinuosity, wetland_coverage, levee_exponential\n\nEach dataclass should have all_passed as a field(init=False) that is auto-computed from the logical AND of all constituent ValidationResults.",
+            "status": "pending",
+            "testStrategy": "Unit tests validating: (1) ValidationResult instantiation with all fields, (2) all_passed correctly computes as AND of all results, (3) dataclasses are serializable to dict for reporting integration",
+            "parentId": "undefined"
+          },
+          {
+            "id": 2,
+            "title": "Implement Meandering Geometric Validation Functions",
+            "description": "Implement the core geometric measurement and validation functions for meandering rivers: wavelength ratio (G1: 10-14×W), curvature ratio (G2: 2-3×W), sinuosity (G4: 1.5-3.0), and curvature-driven width variation (C1).",
+            "dependencies": [
+              1
+            ],
+            "details": "Add measurement and validation functions to physics_validation.py:\n\n1. `measure_wavelength(centerline: Array) -> float`: Use zero-crossing analysis or FFT peak detection to measure dominant wavelength of the centerline oscillations.\n\n2. `measure_radius_of_curvature(centerline: Array) -> tuple[float, float]`: Compute local curvature κ using the formula κ = d²y/dx² / (1 + (dy/dx)²)^(3/2), return mean and std of R_c = 1/|κ| at bend apexes.\n\n3. `measure_sinuosity(centerline: Array, belt_length: int) -> float`: Calculate as path_length / straight_line_distance using np.sum(np.sqrt(1 + np.diff(centerline)**2)).\n\n4. `compute_local_curvature(centerline: Array) -> Array`: Return signed curvature at each x position using np.gradient for derivatives.\n\n5. `_validate_width_bend_variation(centerline, channel_mask, channel_width) -> ValidationResult`: Verify channels are wider in bends (15-30% variation) by correlating local curvature magnitude with measured channel width.\n\nAll validation functions should return ValidationResult with appropriate tolerances (±1 for wavelength ratio, ±0.5 for curvature ratio, ±0.2 for sinuosity).",
+            "status": "pending",
+            "testStrategy": "Unit tests: (1) measure_wavelength on known sinusoid matches 2π/frequency, (2) compute_local_curvature returns zero for straight line and positive/negative for left/right curves, (3) measure_sinuosity returns 1.0 for straight line and >1.5 for known sinuous curve, (4) width variation validation correctly identifies wider bends",
+            "parentId": "undefined"
+          },
+          {
+            "id": 3,
+            "title": "Implement Meandering Facies Placement Validation Functions",
+            "description": "Implement validation functions for meandering facies constraints: point bars on inner bends only (P1), scroll bars confined to point bars (P3), oxbows at cutoff locations (O1-O3), and exponential levee decay (L1).",
+            "dependencies": [
+              1,
+              2
+            ],
+            "details": "Add facies placement validation to physics_validation.py:\n\n1. `_validate_point_bars_inner_only(centerline, pointbar_mask, channel_mask) -> ValidationResult`: For each x position, determine inner side from curvature sign, verify >85% of point bar pixels are on the correct (inner) side of the centerline.\n\n2. `_validate_scroll_bars_in_point_bars(scroll_mask, pointbar_mask) -> ValidationResult`: Compute overlap fraction = (scroll ∩ pointbar) / scroll, expect >90% containment.\n\n3. `_validate_oxbows_at_cutoffs(oxbow_mask, cutoff_locations, channel_width) -> ValidationResult`: If cutoff_locations provided, verify oxbows are within 2×channel_width of cutoff points. If not provided, return passed=True with details noting no cutoffs were tracked.\n\n4. `_validate_exponential_levee(levee_mask, channel_mask, channel_width) -> ValidationResult`: Extract cross-sectional profiles perpendicular to channel, fit y = h0 × exp(-x/L_d), expect R² > 0.8 for exponential fit and L_d in [5, 15] × channel_width.\n\n5. Combine all into `validate_meandering(centerline, masks, channel_width, metrics, cutoff_locations) -> MeanderingValidation`.",
+            "status": "pending",
+            "testStrategy": "Integration tests: (1) Generate meandering images and verify point bar inner-only fraction >0.85, (2) Verify scroll bars have >0.9 overlap with point bars, (3) Extract levee profile and verify exponential fit R² >0.8, (4) Test with synthetic masks where placement is known to be correct/incorrect",
+            "parentId": "undefined"
+          },
+          {
+            "id": 4,
+            "title": "Implement Braided and Anastomosing Validation Functions",
+            "description": "Implement validation functions for braided rivers (bifurcation spacing, bar aspect ratio, channel split/merge) and anastomosing rivers (parent branching, low sinuosity, wetland coverage, levee exponential).",
+            "dependencies": [
+              1,
+              2
+            ],
+            "details": "Add environment-specific validation functions:\n\n**Braided Validation:**\n1. `_validate_bifurcation_spacing(channel_mask, bar_mask, network_metadata) -> ValidationResult`: Measure distance between bifurcation points, expect 3.5-5.5× mean thread width.\n\n2. `_validate_bar_aspect_ratio(bar_mask) -> ValidationResult`: For each connected bar component, measure major/minor axis ratio using image moments, expect 2:1 to 5:1 for mid-channel bars.\n\n3. `_validate_channels_split_merge(channel_mask, network_metadata) -> ValidationResult`: Verify Euler number indicates proper split-merge topology (multiple components that reconnect downstream).\n\n4. `_validate_bars_at_bifurcations(bar_mask, channel_mask) -> ValidationResult`: Verify bars are located at channel splits by checking bar centroids are near bifurcation points.\n\n**Anastomosing Validation:**\n5. `_validate_low_sinuosity(centerlines, threshold=1.3) -> ValidationResult`: Verify all branch sinuosities are below threshold.\n\n6. `_validate_wetland_coverage(marsh_mask, total_area) -> ValidationResult`: Verify marsh fraction is in expected range [0.2, 0.7].\n\n7. `_validate_channels_branch_from_parents(centerlines, branch_metadata) -> ValidationResult`: Verify branches originate from parent channel.\n\n8. Complete `validate_braided()` and `validate_anastomosing()` functions.",
+            "status": "pending",
+            "testStrategy": "Integration tests: (1) Generate 50 braided images, verify bifurcation spacing within expected range, (2) Measure bar aspect ratios, expect mean in [2, 5], (3) Generate anastomosing images, verify sinuosity <1.3, (4) Verify marsh coverage fractions match generator parameters",
+            "parentId": "undefined"
+          },
+          {
+            "id": 5,
+            "title": "Integrate Physics Validation with stats.py and Add Meta-Tests",
+            "description": "Integrate the physics validation framework into the existing stats.py compute_metrics function and create comprehensive meta-tests validating that physics constraints are enforced across generated images.",
+            "dependencies": [
+              1,
+              2,
+              3,
+              4
+            ],
+            "details": "Integration and testing:\n\n1. **stats.py Integration:**\n   - Add optional physics validation to `compute_metrics()` with parameter `validate_physics: bool = False`\n   - When enabled, call appropriate `validate_*` function based on env\n   - Add validation results to flattened output dict with prefix `physics_`\n   - Add QA flags: `physics_all_passed`, individual constraint flags\n\n2. **Export updates:**\n   - Update `__init__.py` to export physics validation types and functions\n   - Add physics validation to `_flatten_metrics` output schema\n\n3. **Meta-tests (tests/test_physics_validation.py):**\n   - Generate 100 meandering images with valid parameters, expect >95% pass rate\n   - Generate 100 braided images with valid parameters, expect >95% pass rate\n   - Generate 100 anastomosing images, expect >95% pass rate\n   - Test that validation correctly FAILS on pre-physics generator output (old generators without physics constraints)\n   - Test edge cases: empty masks, single-pixel channels, extreme parameters\n\n4. **Validation accuracy meta-tests:**\n   - Create synthetic ground-truth images with known correct/incorrect placements\n   - Verify validators correctly identify violations",
+            "status": "pending",
+            "testStrategy": "Meta-tests: (1) 100-image integration test per environment with >95% pass rate threshold, (2) Regression test: old generator output should fail validation, (3) Synthetic ground-truth tests with known-correct and known-incorrect facies placements, (4) Edge case tests with empty/minimal masks",
+            "parentId": "undefined"
+          }
+        ],
+        "complexity": 8,
+        "recommendedSubtasks": 5,
+        "expansionPrompt": "Break down into: (1) ValidationResult and environment-specific validation dataclasses, (2) Meandering validation functions (wavelength, curvature, sinuosity, point bar placement, scroll bar confinement, oxbow locations, levee profile, width variation), (3) Braided validation functions (bifurcation spacing, channel split/merge, bar aspect ratio), (4) Anastomosing validation functions (parent branching, sinuosity, wetland coverage), (5) Integration with stats.py compute_metrics. Include meta-tests for validation accuracy."
+      },
+      {
+        "id": "11",
+        "title": "Update GEOLOGIC_RULES.md Documentation",
+        "description": "Update the GEOLOGIC_RULES.md anchor mappings to reflect all new physics-based functions, adding new anchors for point bars, physics centerline, exponential levees, etc.",
+        "details": "Update `docs/GEOLOGIC_RULES.md` with new entries. Add to the Meandering section:\n\n```markdown\n## Fluvial (Meandering) — Physics-Based\nEnv | Principle | Code Anchor | Notebook Anchor\n--- | --- | --- | ---\nMeandering | Arc-based centerline with λ=10-14×W, R_c=2-3×W | `analog_image_generator.geologic_generators.meander_centerline_physics(height: int, width: int, channel_width: float, rng: np.random.Generator) -> tuple[NDArray, dict]` | `notebooks/fluvial_meandering.ipynb#anchor-fluvial-meander-centerline-physics`\nMeandering | Point bars on inner bends only | `analog_image_generator.geologic_generators.add_point_bars(centerline: NDArray, channel_mask: NDArray, channel_width: float, rng: np.random.Generator) -> NDArray` | `notebooks/fluvial_meandering.ipynb#anchor-fluvial-point-bars`\nMeandering | Scroll bars confined to point bar regions | `analog_image_generator.geologic_generators.add_scroll_bars_physics(centerline: NDArray, point_bar_mask: NDArray, channel_width: float, rng: np.random.Generator) -> NDArray` | `notebooks/fluvial_meandering.ipynb#anchor-fluvial-scroll-bars-physics`\nMeandering | Oxbows at neck cutoff locations only | `analog_image_generator.geologic_generators.add_oxbow_physics(centerline: NDArray, channel_mask: NDArray, channel_width: float, rng: np.random.Generator) -> tuple[NDArray, list]` | `notebooks/fluvial_meandering.ipynb#anchor-fluvial-oxbow-physics`\nMeandering | Exponential levee decay h(x)=h0×exp(-x/Ld) | `analog_image_generator.geologic_generators.add_levees_exponential(channel_mask: NDArray, channel_width: float, rng: np.random.Generator) -> NDArray` | `notebooks/fluvial_meandering.ipynb#anchor-fluvial-levees-exponential`\nMeandering | Curvature-driven width variation ±15-30% | `analog_image_generator.geologic_generators.meander_variable_channel_curvature(centerline: NDArray, shape: tuple, base_width: float, rng: np.random.Generator) -> NDArray` | `notebooks/fluvial_meandering.ipynb#anchor-fluvial-variable-width-curvature`\n```\n\nAdd to Braided section:\n```markdown\n## Fluvial (Braided) — Physics-Based\nEnv | Principle | Code Anchor | Notebook Anchor\n--- | --- | --- | ---\nBraided | Confluence-bifurcation network, spacing 4-5×W | `analog_image_generator.geologic_generators.braided_network(height: int, width: int, channel_width: float, rng: np.random.Generator) -> tuple[NDArray, NDArray, list]` | `notebooks/fluvial_braided.ipynb#anchor-fluvial-braided-network`\nBraided | Bar aspect ratio ≈5:1 at bifurcations | `analog_image_generator.geologic_generators._create_braided_bar(x: int, y: float, length: float, width: float, height: int, width: int) -> NDArray` | `notebooks/fluvial_braided.ipynb#anchor-fluvial-braided-bars`\n```\n\nAdd to Anastomosing section:\n```markdown\n## Fluvial (Anastomosing) — Physics-Based\nEnv | Principle | Code Anchor | Notebook Anchor\n--- | --- | --- | ---\nAnastomosing | Avulsion-connected network with gradient advantage | `analog_image_generator.geologic_generators.anasto_network_avulsion(height: int, width: int, branch_count: int, rng: np.random.Generator) -> tuple[NDArray, list, list]` | `notebooks/fluvial_anastomosing.ipynb#anchor-fluvial-anasto-avulsion`\nAnastomosing | Low sinuosity channels S ∈ [1.0, 1.3] | `analog_image_generator.geologic_generators._create_low_sinuosity_channel(height: int, width: int, base_y: float, rng: np.random.Generator, sinuosity_range: tuple) -> NDArray` | `notebooks/fluvial_anastomosing.ipynb#anchor-fluvial-anasto-low-sinuosity`\n```\n\nAdd new Physics Validation section:\n```markdown\n## Physics Validation\nEnv | Principle | Code Anchor | Notebook Anchor\n--- | --- | --- | ---\nAll | Physics constraint validation framework | `analog_image_generator.physics_validation.validate_meandering(...)` / `validate_braided(...)` / `validate_anastomosing(...)` | `notebooks/fluvial_validation.ipynb#anchor-fluvial-validation`\nAll | Geometric helper functions | `analog_image_generator.geologic_generators.compute_local_curvature(...)` / `measure_wavelength(...)` / `measure_sinuosity(...)` | `notebooks/utilities.ipynb#anchor-utilities-geometry`\n```\n\nAlso update `docs/PALETTES.md` if not already including pointbar facies.",
+        "testStrategy": "Tests:\n1. Run `python scripts/validate_geo_anchors.py` to verify all anchors are valid\n2. Verify each code anchor exists in source (grep for function names)\n3. Verify markdown table formatting is correct (lint)\n4. Check that deprecated old functions are noted as superseded\n5. Cross-reference with PRD to ensure all constraints are documented",
+        "priority": "low",
+        "dependencies": [
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10"
+        ],
+        "status": "pending",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Add Physics-Based Meandering Section to GEOLOGIC_RULES.md",
+            "description": "Add a new '## Fluvial (Meandering) — Physics-Based' section with 6 table entries for the physics-based meandering functions: meander_centerline_physics, add_point_bars, add_scroll_bars_physics, add_oxbow_physics, add_levees_exponential, and meander_variable_channel_curvature.",
+            "dependencies": [],
+            "details": "Insert a new section after the existing Meandering section (after line 20) with the header '## Fluvial (Meandering) — Physics-Based'. Add the table header row and 6 entries following the existing format. Each entry includes: Env (Meandering), Principle (from PRD like 'Arc-based centerline with λ=10-14×W'), Code Anchor (full function signature), and Notebook Anchor (following anchor-fluvial-* pattern). Ensure all anchor IDs use lowercase kebab-case.",
+            "status": "pending",
+            "testStrategy": "Run validate_geo_anchors.py to verify anchors are syntactically valid. Grep for each function name in geologic_generators.py once Task 2 is complete to confirm code anchors exist.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 2,
+            "title": "Add Physics-Based Braided Section to GEOLOGIC_RULES.md",
+            "description": "Add a new '## Fluvial (Braided) — Physics-Based' section with 2 table entries for braided_network and _create_braided_bar functions that implement confluence-bifurcation networks and bar aspect ratios.",
+            "dependencies": [
+              1
+            ],
+            "details": "Insert the section after the new Meandering Physics-Based section. Add table entries for: (1) 'Confluence-bifurcation network, spacing 4-5×W' mapped to braided_network function, (2) 'Bar aspect ratio ≈5:1 at bifurcations' mapped to _create_braided_bar helper. Use notebook anchor pattern notebooks/fluvial_braided.ipynb#anchor-fluvial-braided-network and #anchor-fluvial-braided-bars.",
+            "status": "pending",
+            "testStrategy": "Validate markdown table formatting renders correctly. Verify anchor naming follows kebab-case convention. Run validate_geo_anchors.py after completion.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 3,
+            "title": "Add Physics-Based Anastomosing Section to GEOLOGIC_RULES.md",
+            "description": "Add a new '## Fluvial (Anastomosing) — Physics-Based' section with 2 table entries for avulsion-connected networks and low-sinuosity channel generation.",
+            "dependencies": [
+              2
+            ],
+            "details": "Insert after the Braided Physics-Based section. Add entries for: (1) 'Avulsion-connected network with gradient advantage' mapped to anasto_network_avulsion, (2) 'Low sinuosity channels S ∈ [1.0, 1.3]' mapped to _create_low_sinuosity_channel. Notebook anchors use fluvial_anastomosing.ipynb#anchor-fluvial-anasto-avulsion and #anchor-fluvial-anasto-low-sinuosity patterns.",
+            "status": "pending",
+            "testStrategy": "Verify table formatting consistency with other sections. Confirm sinuosity range notation renders correctly in markdown.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 4,
+            "title": "Add Physics Validation Section to GEOLOGIC_RULES.md",
+            "description": "Add a new '## Physics Validation' section documenting the validation framework functions and geometric helper utilities used across all fluvial environments.",
+            "dependencies": [
+              3
+            ],
+            "details": "Create a new section near the Utilities section. Add two entries: (1) 'Physics constraint validation framework' covering validate_meandering/validate_braided/validate_anastomosing functions from physics_validation module, (2) 'Geometric helper functions' covering compute_local_curvature, measure_wavelength, measure_sinuosity from geologic_generators. Use anchor patterns: fluvial_validation.ipynb#anchor-fluvial-validation and utilities.ipynb#anchor-utilities-geometry.",
+            "status": "pending",
+            "testStrategy": "Verify physics_validation module path is correct. Check that geometric helpers are documented with proper function signatures.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 5,
+            "title": "Verify PALETTES.md Includes pointbar Facies",
+            "description": "Confirm PALETTES.md already includes 'pointbar' in the Meandering facies list and document any needed updates for physics-based facies additions.",
+            "dependencies": [],
+            "details": "Review PALETTES.md line 20 which shows 'Meandering: channel, pointbar, levee, floodplain, oxbow'. The pointbar facies is already present. If any new physics-based functions introduce additional facies (e.g., scroll_bar as distinct from pointbar), document those additions. Currently no changes are needed as existing palettes cover all physics-based facies.",
+            "status": "pending",
+            "testStrategy": "Visual inspection confirms pointbar is listed. Cross-reference with add_point_bars function output to ensure mask names match palette entries.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 6,
+            "title": "Run validate_geo_anchors.py and Fix Any Discrepancies",
+            "description": "Execute the anchor validation script to verify all new GEOLOGIC_RULES.md entries have matching code anchors and notebook anchors, fixing any mismatches found.",
+            "dependencies": [
+              1,
+              2,
+              3,
+              4
+            ],
+            "details": "Run 'python scripts/validate_geo_anchors.py' from the project root. The script checks that: (1) Each Code Anchor points to an existing function in src/, (2) Each Notebook Anchor follows the correct format. Note: Some anchors may not validate until Tasks 2-10 implement the actual functions. Document any expected failures for functions not yet implemented and mark them as 'pending implementation'.",
+            "status": "pending",
+            "testStrategy": "Script exits with 0 if all anchors valid. Capture any warnings about missing implementations. Re-run after Tasks 2-10 are complete to confirm full validation passes.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 7,
+            "title": "Add Superseded Notes for Legacy Functions",
+            "description": "Update existing Meandering/Braided/Anastomosing table entries to note which legacy functions are superseded by new physics-based implementations.",
+            "dependencies": [
+              1,
+              2,
+              3
+            ],
+            "details": "In the original (non-physics-based) sections, add a note column or inline comment indicating superseded status. For example, meander_centerline is superseded by meander_centerline_physics, add_scroll_bars by add_scroll_bars_physics, add_oxbow by add_oxbow_physics, add_levees by add_levees_exponential. This maintains backward compatibility documentation while pointing users to preferred implementations.",
+            "status": "pending",
+            "testStrategy": "Review that superseded notes don't break table formatting. Verify markdown renders correctly with any added notation.",
+            "parentId": "undefined"
+          }
+        ],
+        "complexity": 3,
+        "recommendedSubtasks": 0,
+        "expansionPrompt": "No expansion needed. This is a documentation task that involves adding new table entries to GEOLOGIC_RULES.md for all new physics-based functions. Run validate_geo_anchors.py after updates to verify correctness."
+      },
+      {
+        "id": "12",
+        "title": "Create Visual QA Notebook and Integration Tests",
+        "description": "Create a comprehensive visual QA notebook that generates sample images for all fluvial styles, displays validation results, and provides side-by-side comparison with the old implementation. Also create pytest integration tests.",
+        "details": "Create `notebooks/fluvial_physics_qa.ipynb`:\n\n```python\n# Cell 1: Setup\nimport numpy as np\nimport matplotlib.pyplot as plt\nfrom analog_image_generator import geologic_generators as gg\nfrom analog_image_generator import physics_validation as pv\nfrom analog_image_generator import utils\n\n# Cell 2: Meandering Comparison\n\"\"\"## Meandering: Old vs Physics-Based\n\nCompare the original sinusoidal implementation with the new arc-based physics implementation.\n\"\"\"\nfig, axes = plt.subplots(2, 3, figsize=(15, 10))\n\n# Old implementation (if kept for comparison)\nparams_old = {'height': 512, 'width': 512, 'seed': 42, 'style': 'meandering'}\n# gray_old, masks_old = gg.generate_meandering_old(params_old, utils.seeded_rng(42))\n\n# New physics implementation\nparams_new = {'height': 512, 'width': 512, 'seed': 42, 'style': 'meandering'}\nrng = utils.seeded_rng(42)\ngray_new, masks_new = gg.generate_meandering(params_new, rng)\n\n# Validate\nvalidation = pv.validate_meandering(\n    masks_new['_centerline'],\n    masks_new,\n    masks_new['_channel_width'],\n    cutoff_locations=masks_new.get('_oxbow_cutoffs')\n)\n\n# Display results\naxes[0, 0].imshow(gray_new, cmap='gray')\naxes[0, 0].set_title('Grayscale Output')\n\naxes[0, 1].imshow(masks_new['channel'], cmap='Blues')\naxes[0, 1].set_title('Channel Mask')\n\naxes[0, 2].imshow(masks_new.get('pointbar', np.zeros_like(gray_new)), cmap='Oranges')\naxes[0, 2].set_title('Point Bar Mask (NEW!)')\n\naxes[1, 0].imshow(masks_new.get('scroll_bar', np.zeros_like(gray_new)), cmap='Purples')\naxes[1, 0].set_title('Scroll Bars (in point bars only)')\n\naxes[1, 1].imshow(masks_new.get('oxbow', np.zeros_like(gray_new)), cmap='Greens')\naxes[1, 1].set_title('Oxbows (meander loop shapes)')\n\naxes[1, 2].imshow(masks_new.get('levee', np.zeros_like(gray_new)), cmap='YlOrBr')\naxes[1, 2].set_title('Levees (exponential decay)')\n\nplt.tight_layout()\n\n# Cell 3: Validation Results\n\"\"\"## Validation Results\n\nPhysics constraints validation for the generated image.\n\"\"\"\nprint(\"=\" * 60)\nprint(\"MEANDERING VALIDATION RESULTS\")\nprint(\"=\" * 60)\nprint(f\"Overall: {'PASSED ✓' if validation.all_passed else 'FAILED ✗'}\")\nprint()\nfor field_name in ['wavelength_ratio', 'curvature_ratio', 'sinuosity', \n                   'point_bars_inner_only', 'scroll_bars_in_point_bars',\n                   'oxbows_at_cutoffs', 'levee_exponential', 'width_bend_variation']:\n    result = getattr(validation, field_name)\n    status = '✓' if result.passed else '✗'\n    print(f\"{status} {result.constraint_name}\")\n    print(f\"   Measured: {result.measured_value:.3f}\")\n    print(f\"   Expected: {result.expected_range}\")\n    print()\n\n# Cell 4: Batch Validation\n\"\"\"## Batch Validation (100 seeds)\n\nValidate physics constraints across 100 different seeds.\n\"\"\"\npass_counts = {}\nfor seed in range(100):\n    rng = utils.seeded_rng(seed)\n    gray, masks = gg.generate_meandering(params_new | {'seed': seed}, rng)\n    val = pv.validate_meandering(masks['_centerline'], masks, masks['_channel_width'])\n    for field_name in ['wavelength_ratio', 'curvature_ratio', 'sinuosity', 'point_bars_inner_only']:\n        result = getattr(val, field_name)\n        key = result.constraint_name\n        if key not in pass_counts:\n            pass_counts[key] = 0\n        if result.passed:\n            pass_counts[key] += 1\n\nprint(\"Pass rates across 100 seeds:\")\nfor key, count in pass_counts.items():\n    print(f\"  {key}: {count}%\")\n```\n\nCreate `tests/test_physics_generators.py`:\n\n```python\nimport numpy as np\nimport pytest\nfrom analog_image_generator import geologic_generators as gg\nfrom analog_image_generator import physics_validation as pv\nfrom analog_image_generator import utils\n\n\nclass TestMeanderingPhysics:\n    @pytest.fixture\n    def meandering_output(self):\n        params = {'height': 512, 'width': 512, 'seed': 42}\n        rng = utils.seeded_rng(42)\n        return gg.generate_meandering(params, rng)\n    \n    def test_wavelength_constraint(self, meandering_output):\n        gray, masks = meandering_output\n        centerline = masks['_centerline']\n        channel_width = masks['_channel_width']\n        measured = pv.measure_wavelength(centerline)\n        ratio = measured / channel_width\n        assert 9.0 <= ratio <= 15.0, f\"Wavelength ratio {ratio} outside [9, 15]\"\n    \n    def test_point_bars_exist(self, meandering_output):\n        gray, masks = meandering_output\n        assert 'pointbar' in masks, \"Point bar mask missing\"\n        assert masks['pointbar'].sum() > 0, \"No point bars generated\"\n    \n    def test_point_bars_inner_only(self, meandering_output):\n        gray, masks = meandering_output\n        validation = pv.validate_meandering(\n            masks['_centerline'], masks, masks['_channel_width']\n        )\n        assert validation.point_bars_inner_only.passed\n    \n    def test_oxbows_not_circular(self, meandering_output):\n        gray, masks = meandering_output\n        # Oxbows should have aspect ratio > 2 (elongated, not circular)\n        oxbow = masks.get('oxbow', np.zeros((512, 512)))\n        if oxbow.sum() > 0:\n            ys, xs = np.where(oxbow > 0.5)\n            if len(xs) > 10:\n                extent_x = xs.max() - xs.min()\n                extent_y = ys.max() - ys.min()\n                aspect = max(extent_x, extent_y) / (min(extent_x, extent_y) + 1)\n                assert aspect > 1.5, f\"Oxbow too circular: aspect={aspect}\"\n\n\nclass TestBraidedPhysics:\n    def test_channels_split_merge(self):\n        params = {'height': 512, 'width': 512, 'seed': 42, 'style': 'braided'}\n        rng = utils.seeded_rng(42)\n        gray, masks = gg.generate_braided(params, rng)\n        metadata = masks.get('_network_metadata', [])\n        bifurcations = [m for m in metadata if m['event'] == 'bifurcation']\n        confluences = [m for m in metadata if m['event'] == 'confluence']\n        assert len(bifurcations) > 0, \"No bifurcations in braided network\"\n\n\n@pytest.mark.parametrize(\"seed\", range(10))\ndef test_meandering_batch_validation(seed):\n    params = {'height': 512, 'width': 512, 'seed': seed}\n    rng = utils.seeded_rng(seed)\n    gray, masks = gg.generate_meandering(params, rng)\n    validation = pv.validate_meandering(\n        masks['_centerline'], masks, masks['_channel_width']\n    )\n    assert validation.wavelength_ratio.passed\n    assert validation.sinuosity.passed\n```",
+        "testStrategy": "Meta-tests (tests for the test infrastructure):\n1. All notebook cells execute without error\n2. Batch validation completes in <5 minutes for 100 seeds\n3. Test coverage report shows >80% coverage of new physics functions\n4. Visual outputs render correctly (no blank images)\n5. CI integration: tests run on every PR",
+        "priority": "medium",
+        "dependencies": [
+          "10",
+          "11"
+        ],
+        "status": "pending",
+        "subtasks": [
+          {
+            "id": 1,
+            "title": "Create fluvial_physics_qa.ipynb with Comparison Visualizations",
+            "description": "Build the comprehensive QA notebook with side-by-side visualizations comparing old vs physics-based implementations, validation result displays, and per-style facies mask galleries.",
+            "dependencies": [],
+            "details": "Create `notebooks/fluvial_physics_qa.ipynb` with the following structure:\n\n1. **Setup cell**: Import numpy, matplotlib, geologic_generators, physics_validation, utils\n\n2. **Meandering comparison section**: Generate images with seed=42, display 2x3 grid showing grayscale output, channel mask, point bar mask (NEW), scroll bars, oxbows (meander loop shapes), and levees (exponential decay). Include markdown anchors following project conventions.\n\n3. **Validation results section**: Print formatted validation results for each physics constraint (wavelength_ratio, curvature_ratio, sinuosity, point_bars_inner_only, scroll_bars_in_point_bars, oxbows_at_cutoffs, levee_exponential, width_bend_variation) with pass/fail status, measured values, and expected ranges.\n\n4. **Braided comparison section**: Similar 2x3 visualization grid showing channels, bars, chutes, bifurcation points, and network metadata overlay.\n\n5. **Anastomosing comparison section**: Display branch channels, levees, marsh, fan, and floodplain facies.\n\n6. Include demo checklist markdown cells following the pattern in fluvial_sanity.ipynb. Add anchors like `anchor-fluvial-physics-qa` for traceability.",
+            "status": "pending",
+            "testStrategy": "Meta-tests: (1) All notebook cells execute without error via `jupyter nbconvert --execute`, (2) Visual outputs render correctly with no blank images (verify array.sum() > 0), (3) Validation results display with proper formatting, (4) Notebook loads in <10 seconds",
+            "parentId": "undefined"
+          },
+          {
+            "id": 2,
+            "title": "Create tests/test_physics_generators.py with Parametrized Tests",
+            "description": "Implement pytest integration tests for physics constraints with fixtures, parametrized seed sweeps, and assertions on validation results for all fluvial styles.",
+            "dependencies": [
+              1
+            ],
+            "details": "Create `tests/test_physics_generators.py` with:\n\n1. **TestMeanderingPhysics class**:\n   - `@pytest.fixture` for `meandering_output` generating 512x512 with seed=42\n   - `test_wavelength_constraint`: Verify wavelength/width ratio in [9, 15]\n   - `test_point_bars_exist`: Assert 'pointbar' in masks and sum > 0\n   - `test_point_bars_inner_only`: Use validation framework assertion\n   - `test_oxbows_not_circular`: Check aspect ratio > 1.5 for elongated shape\n   - `test_scroll_bars_in_point_bars`: Verify scroll bars only appear within point bar regions\n\n2. **TestBraidedPhysics class**:\n   - `test_channels_split_merge`: Verify bifurcations and confluences exist in network metadata\n   - `test_bar_spacing`: Validate bar spacing follows physics constraints\n\n3. **TestAnastomosing class**:\n   - `test_branch_channels_exist`: Verify branch channel generation\n   - `test_levee_continuity`: Check levees follow channels\n\n4. **Parametrized batch test**:\n   - `@pytest.mark.parametrize(\"seed\", range(10))` for test_meandering_batch_validation\n   - Assert wavelength_ratio.passed and sinuosity.passed for each seed\n\n5. Follow existing test patterns from test_fluvial.py (determinism, shape/dtype checks).",
+            "status": "pending",
+            "testStrategy": "Run `pytest tests/test_physics_generators.py -v` to verify all tests pass. Check coverage with `pytest --cov=analog_image_generator.geologic_generators --cov=analog_image_generator.physics_validation`. Target >80% coverage of physics functions. Verify parametrized tests run for all 10 seeds.",
+            "parentId": "undefined"
+          },
+          {
+            "id": 3,
+            "title": "Implement Batch Validation Framework with 100-Seed Sweeps and CI Integration",
+            "description": "Create the batch validation infrastructure for running 100-seed sweeps with pass rate reporting, performance optimization, and GitHub Actions CI integration.",
+            "dependencies": [
+              1,
+              2
+            ],
+            "details": "Implement batch validation with:\n\n1. **Batch validation in notebook** (add to fluvial_physics_qa.ipynb):\n   - Loop over 100 seeds for meandering, braided, anastomosing\n   - Track pass counts for each physics constraint\n   - Display pass rate summary table with percentages\n   - Add progress indicator (tqdm if available, else print)\n   - Target execution time <5 minutes for 100 seeds at 512x512\n\n2. **Pytest batch tests** (add to test_physics_generators.py):\n   - `@pytest.mark.slow` decorator for 100-seed tests\n   - `test_meandering_100_seed_pass_rate`: Assert >95% pass rate\n   - `test_braided_100_seed_pass_rate`: Assert >95% pass rate\n   - Use smaller image size (256x256) for CI performance\n\n3. **CI integration** (create/update `.github/workflows/test.yml`):\n   - Add job for physics validation tests\n   - Use `pytest -m \"not slow\"` for fast CI runs\n   - Add scheduled nightly job for `pytest -m slow` batch validation\n   - Set timeout of 10 minutes for batch tests\n   - Add coverage reporting step\n\n4. **Performance optimization**:\n   - Use 256x256 for batch CI tests, 512x512 for notebook demos\n   - Consider parallel execution with pytest-xdist for batch tests\n   - Add `@pytest.mark.timeout(300)` to prevent hangs",
+            "status": "pending",
+            "testStrategy": "Verify: (1) 100-seed batch completes in <5 minutes locally at 512x512, (2) CI workflow runs successfully on push, (3) Slow tests are skipped in normal CI runs but execute in nightly builds, (4) Pass rates are >95% for all styles, (5) Coverage report is generated and uploaded",
+            "parentId": "undefined"
+          }
+        ],
+        "complexity": 6,
+        "recommendedSubtasks": 3,
+        "expansionPrompt": "Break down into: (1) fluvial_physics_qa.ipynb creation with comparison visualizations and validation result displays, (2) tests/test_physics_generators.py with parametrized tests for physics constraints, (3) Batch validation framework (100-seed sweeps with pass rate reporting). Include CI integration considerations."
+      }
+    ],
+    "metadata": {
+      "version": "1.0.0",
+      "lastModified": "2025-12-05T19:32:53.508Z",
+      "taskCount": 12,
+      "completedCount": 8,
+      "tags": [
+        "fluvial-realism-v2"
+      ]
+    }
   }
 }

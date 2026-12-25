@@ -22,8 +22,8 @@
   "global": {
     "logLevel": "info",
     "debug": false,
-    "defaultNumTasks": 10,
-    "defaultSubtasks": 5,
+    "defaultNumTasks": 0,
+    "defaultSubtasks": 0,
     "defaultPriority": "medium",
     "projectName": "Analog Image Generator",
     "ollamaBaseURL": "http://localhost:11434/api",
@@ -32,7 +32,8 @@
     "enableCodebaseAnalysis": true,
     "defaultTag": "fluvial-v1",
     "azureOpenaiBaseURL": "https://your-endpoint.openai.azure.com/",
-    "userId": "1234567890"
+    "userId": "1234567890",
+    "anonymousTelemetry": false
   },
   "claudeCode": {
     "timeout": 120000,
