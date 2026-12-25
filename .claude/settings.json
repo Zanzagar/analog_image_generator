@@ -1,4 +1,5 @@
 {
+  "_nothing_asks": "No ask rules: they prompt in every mode, bypass included, and the owner wants no clicks (claude-harness ADR 0001, amendment 2026-12-25).",
   "permissions": {
     "deny": [
       "Read(~/.ssh/*)",
@@ -79,22 +80,8 @@
       "Bash(git * commit * --no-verify *)",
       "Bash(git * commit -n *)",
       "Bash(git * commit * -n)",
-      "Bash(git * commit * -n *)"
-    ],
-    "ask": [
-      "Workflow",
-      "Bash(git reset --hard *)",
-      "Bash(gh repo delete *)",
-      "Bash(git push *--delete*)",
-      "Bash(git push -d *)",
-      "Bash(git push * -d)",
-      "Bash(git push * -d *)",
-      "Bash(git push * :**)",
-      "Bash(git -* push *--delete*)",
-      "Bash(git -* push -d *)",
-      "Bash(git -* push * -d)",
-      "Bash(git -* push * -d *)",
-      "Bash(git -* push * :**)"
+      "Bash(git * commit * -n *)",
+      "Bash(gh repo delete*)"
     ]
   },
   "_harness": "claude-harness settings/permissions-deny.snippet.json + settings/git-hygiene.snippet.json (floor as amended 2026-09-24) merged 2026-09-28 with the grilling gate adopted (.githooks + .github/workflows/grill-gate.yml, core.hooksPath=.githooks per clone), on the owner's decision of 2026-09-28: every project gets the rules and the commit gate. Deny = credential guards, force-push in any spelling, deleting main/master, --no-verify/-n; ask = Workflow, reset --hard, remote-branch deletion, repository deletion."
