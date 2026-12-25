@@ -1,10 +1,10 @@
 export const meta = {
   name: 'question-fanout-audit',
-  description: 'Investigate one topic via question-diverse agents, then one write-nothing adversarial verifier per claim; a wave with dead verifiers is UNVERIFIED',
-  whenToUse: 'Any investigation or audit big enough for multiple agents. Encodes the SS2 field rules (docs/multi-agent-field-rules.md; precedence and caps in docs/adr/0001): fan out on questions not replicas; verifiers break one named claim each; count started vs returned.',
+  description: 'Investigate one topic via question-diverse agents, then one write-nothing adversarial verifier per QUESTION, on its top-ranked claim; a wave with dead verifiers is UNVERIFIED',
+  whenToUse: 'An investigation or audit whose answers must be checked before they are used: one agent per distinct question, then one verifier per question. Agents that only search, read, build or compare do not need it. Field rules: claude-harness docs/multi-agent-field-rules.md; precedence and caps: claude-harness docs/adr/0001-verification-precedence.md.',
   phases: [
     { title: 'Investigate', detail: 'one agent per QUESTION — distinct aims, never replicas' },
-    { title: 'Verify', detail: 'one write-nothing verifier per claim, incl. one on the real entry point' },
+    { title: 'Verify', detail: 'one write-nothing verifier per question (its top-ranked claim), plus one on the real entry point' },
   ],
 }
 
@@ -37,32 +37,33 @@ export const meta = {
 //                                      //   belongs in groundBrief, where verifiers never see it.
 //   entryPointQuestion?: string,       // end-to-end check via the REAL entry point (strongly recommended).
 //                                      //   It is verified FIRST and survives any cap.
-//   verifierBudget?: number,           // max verifiers to spawn (default 6, HARD-CAPPED at 6 below; a larger
-//                                      //   request is clamped and logged). THIS FIELD EXISTS BECAUSE ITS
-//                                      //   ABSENCE COST A FIVE-HOUR USAGE LIMIT on 2026-09-02: one verifier
-//                                      //   per claim, uncapped, meant 29 investigators asked for 1,069 of
-//                                      //   them. Claims are interleaved across questions and the count NOT
-//                                      //   verified is logged and returned as `unverifiedClaims` — a capped
-//                                      //   wave is complete-as-run, never complete-as-asked.
+//   verifierBudget?: number,           // may LOWER the verifier count, never raise it. Default and HARD
+//                                      //   CAP: one per question that returned claims (its top-ranked
+//                                      //   claim) plus the entry point (docs/adr/0001,
+//                                      //   #amendment-2026-10-12-one-verifier-per-question). A larger
+//                                      //   request is clamped and logged. One verifier per CLAIM cost a
+//                                      //   five-hour usage limit on 2026-09-02 (29 investigators asked for
+//                                      //   1,069) and, uncapped again on 2026-10-12, put about 80 behind one
+//                                      //   9-question inventory. Every claim NOT verified is logged and
+//                                      //   returned in `unverified` — a wave is complete-as-run, never
+//                                      //   complete-as-asked.
 // }
 
 if (!args || !args.topic || !Array.isArray(args.questions) || args.questions.length === 0) {
   throw new Error('args required: {topic, questions[], groundBrief?, entryPointQuestion?}')
 }
 
-// HARD CAPS, enforced here so that no brief, caller or session setting can
-// exceed them through this script. Decided 2026-09-02 and recorded in
-// claude-harness docs/adr/0001-verification-precedence.md: three CONCURRENT
-// waves of 6 investigators + 12 verifiers spent ~30% of a week's model usage
-// in under twenty minutes. A wave is the LAST resort after Pocock's skills and
-// Codex review; run ONE at a time; say what it will spawn before launching it.
-const MAX_QUESTIONS = 6
-const MAX_VERIFIERS = 6
-if (args.questions.length > MAX_QUESTIONS) {
-  throw new Error(`question-fanout-audit refuses ${args.questions.length} questions: the hard cap is ${MAX_QUESTIONS} (docs/adr/0001). Reshape the wave; do not split it into concurrent waves.`)
-}
+// THE VERIFIER CAP, decided by the owner on the evening of 2026-10-12 (claude-harness
+// docs/adr/0001-verification-precedence.md, #amendment-2026-10-12-one-verifier-per-question),
+// after that afternoon's lift (#amendment-2026-10-12-caps-lifted) put about 80 verifiers
+// behind one inventory: QUESTIONS ARE UNCAPPED, and each question gets ONE verifier, on its
+// top-ranked claim — never one per claim. The entry point, when given, gets its own,
+// first. verifierBudget may lower the count, never raise it; the tail is logged and
+// returned as unverified. One checking wave at a time; say what it will spawn before
+// launching it (docs/adr/0001, #amendment-2026-12-23-breadth-and-checking). An inline workflow
+// written to get past this cap is a rule violation, not a loophole.
 
-const PREMISE_RULE = `Treat every fact in this brief as a hypothesis, including counts and quoted file contents. A premise that turns out to be wrong is a finding that OUTRANKS the task. Do not soften findings. Never run a state-mutating git command; scratch files go in the session scratchpad, never the repo.`
+const PREMISE_RULE = `Treat every fact in this brief as a hypothesis, including counts and quoted file contents; only an ENVIRONMENT section, where there is one, is given as fact (say so first if one of its facts proves wrong). A premise that turns out to be wrong is a finding that OUTRANKS the task. Do not soften findings. Never run a state-mutating git command; scratch files go in a folder of your own under the session scratchpad (make it with mktemp -d: the other agents of this run share the parent), never the repo.`
 
 const FINDINGS = {
   type: 'object', required: ['answer', 'claims'],
@@ -78,7 +79,8 @@ const FINDINGS = {
       type: 'array', maxItems: 6, items: { type: 'string' },
       description: 'AT MOST 6 claims, ranked most load-bearing first. A claim is something that would change ' +
         'code, a document or a decision if it were false — NOT an environment fact you checked along the way. ' +
-        'Each becomes one adversarial verifier, so a claim nobody would act on wastes the whole budget for it. ' +
+        'ONLY YOUR FIRST CLAIM gets an adversarial verifier (one per question, docs/adr/0001): put first the ' +
+        'claim whose falsity would cost the most. The rest are reported as unverified. ' +
         'Put everything else in `answer`.'
     },
   },
@@ -86,7 +88,9 @@ const FINDINGS = {
 const VERDICT = {
   type: 'object', required: ['verdict', 'evidence'],
   properties: {
-    verdict: { type: 'string', enum: ['HOLDS', 'PARTIALLY-BROKEN', 'BROKEN'] },
+    // UNVERIFIABLE as in implement-slices.js: without it, verifiers that could not find the data had to
+    // answer BROKEN (measured 2026-09-01, the `environment` note above).
+    verdict: { type: 'string', enum: ['HOLDS', 'PARTIALLY-BROKEN', 'BROKEN', 'UNVERIFIABLE'], description: 'UNVERIFIABLE only when what the claim is about cannot be reached; say what was tried' },
     evidence: { type: 'string', description: 'What was actually run/read; the defect if broken' },
   },
 }
@@ -103,51 +107,66 @@ const answers = await parallel(briefs.map((b, i) => () => agent(b, { label: `q${
 const dead = answers.map((a, i) => (a ? null : i + 1)).filter(Boolean)
 if (dead.length) log(`WARNING: question agents died: q${dead.join(', q')} — their questions are UNANSWERED, not empty`)
 
-// INTERLEAVED, NOT FLATTENED. Flattening in question order let q1's fifty-one
-// claims eat the whole budget: on 2026-09-02 the capture-prep wave returned 1
-// verdict of 295 started, and a wave with dead verifiers is UNVERIFIED. Taking
-// one claim per question per pass means a budget cut anywhere still leaves
-// every question with its most load-bearing claim checked.
+// ONE PER QUESTION: each question's TOP-RANKED claim, in question order. Not
+// flattened (2026-09-02: q1's fifty-one claims ate the whole budget) and no
+// longer interleaved to every claim: a dead or empty question's slot is NOT
+// handed to another question's lower-ranked claim, so no question is checked twice
+// while another is checked not at all.
 const perQuestion = answers.map((a, i) => (a ? a.claims.map((c) => ({ from: `q${i + 1}`, claim: c })) : []))
-const interleaved = []
-for (let rank = 0; rank < Math.max(0, ...perQuestion.map((q) => q.length)); rank += 1) {
-  for (const q of perQuestion) if (q[rank]) interleaved.push(q[rank])
-}
+const top = perQuestion.map((q) => q[0]).filter(Boolean)
 // The entry point goes FIRST: it is the only claim that exercises the real
-// thing end to end, so it must survive any cap.
-if (args.entryPointQuestion) interleaved.unshift({ from: 'entry-point', claim: args.entryPointQuestion })
+// thing end to end, so it must survive any budget.
+if (args.entryPointQuestion) top.unshift({ from: 'entry-point', claim: args.entryPointQuestion })
+const emitted = [...(args.entryPointQuestion ? [top[0]] : []), ...perQuestion.flat()]
 
-const requestedBudget = Number.isInteger(args.verifierBudget) ? args.verifierBudget : MAX_VERIFIERS
-const budget = Math.min(requestedBudget, MAX_VERIFIERS)
-if (requestedBudget > MAX_VERIFIERS) log(`verifierBudget ${requestedBudget} requested; CLAMPED to the hard cap ${MAX_VERIFIERS} (docs/adr/0001)`)
-const claims = interleaved.slice(0, budget)
-const dropped = interleaved.length - claims.length
+// Named claimBudget, not budget: `budget` is also a Workflow runtime hook.
+const cap = top.length
+const requested = Number.isInteger(args.verifierBudget) && args.verifierBudget >= 0 ? args.verifierBudget : cap
+if (requested > cap) log(`verifierBudget ${requested} requested; CLAMPED to ${cap}: one per question${args.entryPointQuestion ? ', plus the entry point' : ''} (docs/adr/0001)`)
+// The entry point survives any budget, zero included.
+const claimBudget = Math.max(Math.min(requested, cap), args.entryPointQuestion ? 1 : 0)
+const claims = top.slice(0, claimBudget)
+const notSent = emitted.filter((c) => !claims.includes(c))
+const dropped = notSent.length
 // NO SILENT CAPS. A cap nobody is told about reads as "everything was checked",
 // which is the same lie as a dead verifier reported as a pass.
-log(`${interleaved.length} claims emitted; verifying ${claims.length} (budget ${budget})` +
-  (dropped > 0 ? ` — ${dropped} NOT VERIFIED, lowest-ranked first, per question` : ''))
+log(`${emitted.length} claims emitted; verifying ${claims.length} (one per question${args.entryPointQuestion ? ', plus the entry point' : ''}` +
+  `${claimBudget < cap ? `, budget ${claimBudget}` : ''})` + (dropped > 0 ? ` — ${dropped} NOT VERIFIED, returned as \`unverified\`` : ''))
 
 phase('Verify')
+// async, so that an agent() that throws at once is caught like one whose promise fails.
+const ask = async (prompt, opts) => agent(prompt, opts)
 const verdicts = await parallel(
   claims.map((c, i) => () =>
-    agent(
-      `TOPIC: ${args.topic}${env}\nYou are a WRITE-NOTHING adversarial verifier. You have ONE job: try to BREAK this single claim (from ${c.from}):\n"${c.claim}"\nDrive the real code/data yourself — do not trust any prior agent's report. ${c.from === 'entry-point' ? 'Specifically: exercise the REAL entry point end-to-end, not the internal functions others measured.' : ''}\nFor any assertion you rely on, name the one-line mutation that should break it and check that it does. A HOLDS verdict with evidence is as valuable as a break. ${PREMISE_RULE}\nReturn via StructuredOutput.`,
+    ask(
+      `TOPIC: ${args.topic}${env}\nYou are a WRITE-NOTHING adversarial verifier. You have ONE job: try to BREAK this single claim (from ${c.from}):\n"${c.claim}"\nDrive the real code/data yourself — do not trust any prior agent's report. ${c.from === 'entry-point' ? 'Specifically: exercise the REAL entry point end-to-end, not the internal functions others measured.' : ''}\nIf the claim rests on a test, check in a scratch copy that a one-line change to the code makes that test fail. A HOLDS verdict with evidence is as valuable as a break. ${PREMISE_RULE}\nReturn via StructuredOutput.`,
       { label: `verify:${c.from}#${i + 1}`, phase: 'Verify', schema: VERDICT }
-    ).then((v) => ({ ...c, ...(v || { verdict: 'AGENT-DIED', evidence: 'verifier did not return' }) }))
+    // agent() can THROW as well as return null (output that fails the schema five times, a stall on every
+    // attempt); parallel() would then leave a bare null here and the accounting below would crash on it.
+    ).catch(() => null).then((v) => ({ ...c, ...(v || { verdict: 'AGENT-DIED', evidence: 'verifier did not return' }) }))
   )
 )
 
 // A partly-failed verifier wave is worse than a failed one: never report confident-unverified.
 const deadVerifiers = verdicts.filter((v) => v.verdict === 'AGENT-DIED')
-const status = dead.length || deadVerifiers.length ? 'UNVERIFIED-PARTIAL' : 'VERIFIED'
-if (status !== 'VERIFIED') log(`Wave status: ${status} — ${dead.length} question agents and ${deadVerifiers.length} verifiers died. Treat ALL findings as unverified; resume with resumeFromRunId.`)
+const unreached = verdicts.filter((v) => v.verdict === 'UNVERIFIABLE')
+// ADR 0001: every claim that was not verified is returned, whether no verifier was sent or the one sent settled nothing.
+const unverified = [...notSent, ...claims.filter((c, i) => ['AGENT-DIED', 'UNVERIFIABLE'].includes(verdicts[i].verdict))]
+const notHeld = verdicts.filter((v) => v.verdict === 'BROKEN' || v.verdict === 'PARTIALLY-BROKEN')
+// VERIFIED means every checked claim HOLDS, and that something was checked.
+const status = dead.length || deadVerifiers.length || unreached.length ? 'UNVERIFIED-PARTIAL'
+  : claims.length === 0 ? 'UNVERIFIED-NOTHING-CHECKED'
+    : notHeld.length ? 'CHECKED-NOT-ALL-HOLD' : 'VERIFIED'
+if (dead.length || deadVerifiers.length) log(`Wave status: ${status} — ${dead.length} question agents and ${deadVerifiers.length} verifiers died. Treat ALL findings as unverified; resume with resumeFromRunId.`)
+else if (status !== 'VERIFIED') log(`Wave status: ${status} — ${claims.length - unreached.length} claims were checked and ${notHeld.length} of them did not hold; ${unreached.length} could not be checked; see \`verdicts\`.`)
 
 return {
   status,
   // `unverifiedClaims` is reported even when the wave is VERIFIED, because a
   // capped wave is complete-as-run and NOT complete-as-asked. Reporting only
   // `status` would let a budget cut read as full coverage.
-  unverifiedClaims: dropped,
+  unverifiedClaims: unverified.length,
+  unverified,
   started: { questions: briefs.length, verifiers: claims.length },
   returned: { questions: briefs.length - dead.length, verifiers: claims.length - deadVerifiers.length },
   answers: answers.map((a, i) => ({ question: args.questions[i], ...(a || { answer: 'AGENT DIED — unanswered' }) })),

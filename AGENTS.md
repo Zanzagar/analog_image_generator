@@ -17,26 +17,30 @@ reference only: task-master is retired and pending tasks live in `tasks.md`.
 
 ## Workflow precedence (harness ADR 0001)
 
-1. **Pocock's skills are the default workflow**: grill / grill-with-docs before creative or scope-changing
+1. **Pocock's skills are the default workflow**: grilling before creative or scope-changing
    work, domain-modeling for `CONTEXT.md` and ADRs, tdd for code that must stay correct,
    verification-before-completion before any "done", handoff saved in-repo (`docs/handoffs/`). Invoked on
    judgment, except where a gate says otherwise.
 2. **Codex adversarial review is the check on any diff that matters** (`/codex:adversarial-review`,
    `/code-review`): flag-only, on demand; findings are claims to verify, never auto-applied. The stop-time
    review gate stays disabled.
-3. **A fan-out wave is the last resort**, for one job neither of the above can do: breaking a claim about a
-   measurement, an artifact or an archive that no test pins and no diff review reaches.
 
-## Multi-agent runs
+## Multi-agent runs (claude-harness ADR 0001 `#amendment-2026-12-23-breadth-and-checking`)
 
-- **One wave at a time, never concurrent.**
-- **At most 6 questions and at most 6 verifiers per wave**; the entry-point / decision-critical claim is
-  verified first; the tail is logged as unverified, not silently covered.
-- **Say what the wave will spawn before launching it**, in the reply the owner reads.
-- Run waves through `.claude/workflows/question-fanout-audit.js` (the hard-capped harness copy). An inline
-  `Workflow` script that exceeds the caps is a rule violation, not a tooling gap.
-- Ultracode ON does not reopen the caps (owner, 2026-09-02).
-- Verifiers write nothing; premises in a brief are hypotheses (harness `docs/multi-agent-field-rules.md`).
+- **Breadth is an ordinary tool.** Searching, reading, building and comparing may use as many agents as there are
+  different questions or tasks, side by side. Never two agents on the same brief.
+- **Checking is capped: one checker for each question**, on the claim that would cost the most if it were wrong. The
+  entry-point claim gets its own, first.
+- **One checking wave at a time, never concurrent.** Run it through `.claude/workflows/question-fanout-audit.js`. An
+  inline `Workflow` script written to get past the cap is a rule violation. Ultracode does not lift it.
+- **A claim that had no check of its own may be used, worded as unchecked, with what would settle it.** It is never
+  passed on as checked.
+- **Say what a run will spawn before launching it**, in the reply the owner reads. `Workflow` stays in
+  `permissions.ask`, so he approves each launch.
+- **No subagent runs a cheaper model than its session's own unless the owner asks.** Leave `model` unset. If usage is
+  tight, put the trade-off to him before launching. Enforced per machine by claude-harness
+  `hooks/session-model-floor.mjs` (`node tools/install-model-floor.mjs` there).
+- Checkers write nothing; premises in a brief are hypotheses (claude-harness `docs/multi-agent-field-rules.md`).
 
 ## Git
 
