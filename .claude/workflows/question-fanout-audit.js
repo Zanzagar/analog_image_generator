@@ -52,6 +52,9 @@ export const meta = {
 if (!args || !args.topic || !Array.isArray(args.questions) || args.questions.length === 0) {
   throw new Error('args required: {topic, questions[], groundBrief?, entryPointQuestion?}')
 }
+if (args.entryPointQuestion !== undefined && (typeof args.entryPointQuestion !== 'string' || !args.entryPointQuestion.trim())) {
+  throw new Error('entryPointQuestion, where given, must be a claim to check: a blank one would take the first checker and prove nothing')
+}
 
 // THE VERIFIER CAP, decided by the owner on the evening of 2026-10-12 (claude-harness
 // docs/adr/0001-verification-precedence.md, #amendment-2026-10-12-one-verifier-per-question),
@@ -101,7 +104,12 @@ const ground = args.groundBrief ? `\nGROUND BRIEF (hypotheses, not truth):\n${ar
 const env = args.environment ? `\nENVIRONMENT (where things are; facts, not hypotheses):\n${args.environment}\n` : ''
 const briefs = args.questions.map((q, i) => `TOPIC: ${args.topic}${env}${ground}\nYOUR QUESTION (yours alone — answer THIS, not the general topic): ${q}\n${PREMISE_RULE}\nReturn via StructuredOutput.`)
 log(`Dispatching ${briefs.length} question agents (started must equal ${briefs.length})…`)
-const answers = await parallel(briefs.map((b, i) => () => agent(b, { label: `q${i + 1}`, phase: 'Investigate', schema: FINDINGS })))
+// async, so that an agent() that throws at once is caught like one whose promise fails: either is one dead agent.
+const ask = async (prompt, opts) => agent(prompt, opts)
+const said = (x) => typeof x === 'string' && x.trim() !== ''
+const answers = (await parallel(briefs.map((b, i) => () => ask(b, { label: `q${i + 1}`, phase: 'Investigate', schema: FINDINGS }).catch(() => null))))
+  // A blank claim is no claim: a checker sent after it would find nothing to break.
+  .map((a) => (a ? { ...a, claims: (a.claims || []).filter(said) } : a))
 
 // Accounting: started vs returned. A null is a dead agent, not a skippable item.
 const dead = answers.map((a, i) => (a ? null : i + 1)).filter(Boolean)
@@ -134,8 +142,8 @@ log(`${emitted.length} claims emitted; verifying ${claims.length} (one per quest
   `${claimBudget < cap ? `, budget ${claimBudget}` : ''})` + (dropped > 0 ? ` — ${dropped} NOT VERIFIED, returned as \`unverified\`` : ''))
 
 phase('Verify')
-// async, so that an agent() that throws at once is caught like one whose promise fails.
-const ask = async (prompt, opts) => agent(prompt, opts)
+// Other words for its own claim are fine; the exact words of another one mean that its own was not checked.
+const anothers = (says, own) => said(says) && says.trim() !== own.trim() && claims.some((x) => x.claim.trim() === says.trim())
 const verdicts = await parallel(
   claims.map((c, i) => () =>
     ask(
@@ -143,7 +151,12 @@ const verdicts = await parallel(
       { label: `verify:${c.from}#${i + 1}`, phase: 'Verify', schema: VERDICT }
     // agent() can THROW as well as return null (output that fails the schema five times, a stall on every
     // attempt); parallel() would then leave a bare null here and the accounting below would crash on it.
-    ).catch(() => null).then((v) => ({ ...c, ...(v || { verdict: 'AGENT-DIED', evidence: 'verifier did not return' }) }))
+    ).catch(() => null)
+    // The assignment last: what a checker returns may not rename the claim it was given. A verdict without evidence settles nothing.
+      .then((v) => (!v ? { verdict: 'AGENT-DIED', evidence: 'verifier did not return', ...c }
+        : !said(v.evidence) ? { ...v, verdict: 'UNVERIFIABLE', evidence: `returned ${v.verdict} without evidence`, ...c }
+        : anothers(v.claim, c.claim) ? { ...v, verdict: 'UNVERIFIABLE', evidence: `answered another checker's claim: ${v.evidence}`, ...c }
+        : { ...v, ...c }))
   )
 )
 
